@@ -19,7 +19,11 @@ mod guard;
 mod rewrite;
 
 /// Counts and snapshot ID for a successfully committed post.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// This type is `#[non_exhaustive]`: callers read its fields but cannot
+/// construct it, so later releases can add fields without a breaking change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PostResult {
     /// Number of newly inserted Items.
     pub inserted: u64,
@@ -51,6 +55,15 @@ pub struct PostResult {
 pub struct ItemWriter {
     config: Arc<AttemptConfig>,
     owner: Arc<Mutex<OwnerState>>,
+}
+
+impl std::fmt::Debug for ItemWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemWriter")
+            .field("table", &self.config.table)
+            .field("scratch_root", &self.config.scratch_root)
+            .finish_non_exhaustive()
+    }
 }
 
 struct AttemptConfig {

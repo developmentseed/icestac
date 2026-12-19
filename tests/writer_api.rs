@@ -16,17 +16,31 @@ async fn post_from_another_crate(
         .await
 }
 
+fn result_fields(result: &PostResult) -> (u64, u64, i64) {
+    (result.inserted, result.replaced, result.snapshot_id)
+}
+
+fn assert_send<T: Send>(_: &T) {}
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+fn assert_copy_debug<T: Copy + std::fmt::Debug>() {}
+
+/// Sharing `Arc<ItemWriter>` between spawned tasks needs a `Send` future.
+fn assert_post_future_is_send<R: RecordBatchReader + Send + 'static>(
+    writer: &ItemWriter,
+    reader: R,
+) {
+    assert_send(&writer.post(reader));
+}
+
 #[test]
-fn result_fields_are_public() {
-    let result = PostResult {
-        inserted: 1,
-        replaced: 2,
-        snapshot_id: 3,
-    };
-    assert_eq!(
-        (result.inserted, result.replaced, result.snapshot_id),
-        (1, 2, 3)
-    );
-    // Type-check the external caller without needing a catalog fixture.
+fn public_signatures_type_check_from_another_crate() {
+    // Compile-time checks only; no catalog fixture is needed.
     let _ = post_from_another_crate;
+    let _ = result_fields;
+    let _ = assert_post_future_is_send::<Box<dyn RecordBatchReader + Send>>;
+    assert_send_sync::<ItemWriter>();
+    assert_send_sync::<Arc<ItemWriter>>();
+    assert_copy_debug::<PostResult>();
 }
