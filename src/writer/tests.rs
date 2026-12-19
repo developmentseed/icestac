@@ -18,8 +18,8 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
 use iceberg::spec::{
-    NullOrder, PartitionSpec, Schema as IcebergSchema, SortDirection, SortField, SortOrder,
-    Transform,
+    FormatVersion, NullOrder, PartitionSpec, Schema as IcebergSchema, SortDirection, SortField,
+    SortOrder, Transform,
 };
 use iceberg::table::Table;
 use iceberg::{CatalogBuilder, NamespaceIdent, TableCreation};
@@ -36,7 +36,11 @@ const WATCHDOG: Duration = Duration::from_secs(10);
 type Batch = std::result::Result<RecordBatch, ArrowError>;
 
 fn batch(ids: &[&str]) -> RecordBatch {
-    let rows = ids.len();
+    payload(&ids.iter().map(|id| (*id, "test.tif")).collect::<Vec<_>>())
+}
+
+fn payload(items: &[(&str, &str)]) -> RecordBatch {
+    let rows = items.len();
     let datetime = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
     let link = Arc::new(Field::new_struct(
         "item",
@@ -54,7 +58,9 @@ fn batch(ids: &[&str]) -> RecordBatch {
     );
     let assets = StructArray::from(vec![(
         Arc::new(Field::new("href", DataType::Utf8, false)),
-        Arc::new(StringArray::from(vec!["test.tif"; rows])) as _,
+        Arc::new(StringArray::from_iter_values(
+            items.iter().map(|(_, href)| *href),
+        )) as _,
     )]);
     let schema = Schema::new(vec![
         Field::new("type", DataType::Utf8, false),
@@ -71,7 +77,9 @@ fn batch(ids: &[&str]) -> RecordBatch {
         Arc::new(schema),
         vec![
             Arc::new(StringArray::from(vec!["Feature"; rows])),
-            Arc::new(StringArray::from(ids.to_vec())),
+            Arc::new(StringArray::from_iter_values(
+                items.iter().map(|(id, _)| *id),
+            )),
             Arc::new(StringArray::from(vec![COLLECTION; rows])),
             new_null_array(&DataType::Binary, rows),
             new_null_array(&datetime, rows),
@@ -167,11 +175,11 @@ impl Fixture {
     }
 
     fn writer(&self) -> ItemWriter {
-        ItemWriter::new(
-            self.catalog.clone(),
-            self.ident.clone(),
-            self.scratch.path().into(),
-        )
+        self.writer_with(self.catalog.clone())
+    }
+
+    fn writer_with(&self, catalog: Arc<dyn Catalog>) -> ItemWriter {
+        ItemWriter::new(catalog, self.ident.clone(), self.scratch.path().into())
     }
 }
 
@@ -200,12 +208,20 @@ impl Gate {
 #[derive(Default)]
 pub(super) struct AttemptEvents {
     loads: AtomicUsize,
+    before_commit: StdMutex<Option<Gate>>,
     before_close: StdMutex<Option<Gate>>,
 }
 
 impl AttemptEvents {
     pub(super) fn loading(&self) {
         self.loads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn committing(&self) {
+        let gate = self.before_commit.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
     }
 
     pub(super) fn closing(&self) {
@@ -296,19 +312,24 @@ async fn ownership_and_cleanup() {
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     assert!(active_dir.exists());
     assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
-    release_close.send(()).unwrap();
-
-    assert_eq!(timeout(WATCHDOG, follower).await.unwrap().unwrap(), 2);
-    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 2);
-    assert_directory_entries(fixture.scratch.path(), &[sentinel]);
-    let reloaded = fixture.catalog.load_table(&fixture.ident).await.unwrap();
-    assert_eq!(reloaded.metadata_location(), table.metadata_location());
-    assert_eq!(reloaded.metadata(), table.metadata());
-    assert!(reloaded.metadata().current_snapshot().is_none());
-    assert_eq!(fs::read(metadata_path).unwrap(), metadata_bytes);
     let metadata_dir = metadata_path.parent().unwrap();
     assert_directory_entries(metadata_dir, &[metadata_path.into()]);
     assert_directory_entries(metadata_dir.parent().unwrap(), &[metadata_dir.into()]);
+    assert_eq!(fs::read(metadata_path).unwrap(), metadata_bytes);
+    let reloaded = fixture.catalog.load_table(&fixture.ident).await.unwrap();
+    assert_eq!(reloaded.metadata(), table.metadata());
+    release_close.send(()).unwrap();
+
+    let committed = timeout(WATCHDOG, follower).await.unwrap().unwrap();
+    assert_eq!((committed.inserted, committed.replaced), (2, 0));
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 2);
+    assert_directory_entries(fixture.scratch.path(), &[sentinel]);
+    let reloaded = fixture.catalog.load_table(&fixture.ident).await.unwrap();
+    let snapshot = reloaded.metadata().current_snapshot().unwrap();
+    assert_eq!(snapshot.snapshot_id(), committed.snapshot_id);
+    assert_eq!(snapshot.parent_snapshot_id(), None);
+    assert_eq!(reloaded.metadata().snapshots().len(), 1);
+    assert_eq!(fs::read(metadata_path).unwrap(), metadata_bytes);
 }
 
 fn assert_directory_entries(root: &Path, expected: &[PathBuf]) {
@@ -338,13 +359,11 @@ async fn late_reader_error_preserves_source_and_allows_a_follower() {
         if source.downcast_ref::<io::Error>().unwrap().kind() == io::ErrorKind::BrokenPipe)
     );
     assert_directory_entries(fixture.scratch.path(), &[]);
-    assert_eq!(
-        writer
-            .attempt(reader(std::iter::once(Ok(batch(&["valid"])))))
-            .await
-            .unwrap(),
-        1
-    );
+    let result = writer
+        .attempt(reader(std::iter::once(Ok(batch(&["valid"])))))
+        .await
+        .unwrap();
+    assert_eq!((result.inserted, result.replaced), (1, 0));
     assert_directory_entries(fixture.scratch.path(), &[]);
 }
 
@@ -472,7 +491,10 @@ async fn unwinding_blocks_followers_without_catalog_or_reader_access() {
     let error = writer.attempt(untouched_reader()).await.unwrap_err();
     assert!(matches!(error, Error::AttemptBlocked(table) if table == fixture.ident));
     assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+    assert_directory_entries(fixture.scratch.path(), &[]);
 }
+
+mod integration;
 
 #[test]
 fn no_runtime_fails_before_starting_work() {
