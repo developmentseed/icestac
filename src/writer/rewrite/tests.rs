@@ -324,7 +324,9 @@ async fn snapshotless_stages_only_inherits_and_uses_new_names_each_attempt() {
     let mut previous = Vec::new();
     for _ in 0..2 {
         let mut spool = fx.spool(&[&[("a", "first")], &[("b", "second")]]);
-        let staged = base.stage(&mut spool, &no_cancel).await;
+        let staged = base
+            .stage(&mut spool, WriterLimits::default(), &no_cancel)
+            .await;
         let output = staged.outcome.unwrap();
         assert_eq!((output.inserted, output.replaced), (2, 0));
         assert!(output.removals.is_empty());
@@ -396,7 +398,9 @@ async fn mixed_rewrite_removes_exact_files_and_preserves_survivor_payload_and_li
         .await
         .unwrap();
     let mut spool = fx.spool(&[&[("a", "new"), ("d", "new too")], &[("e", "insert")]]);
-    let staged = base.stage(&mut spool, &no_cancel).await;
+    let staged = base
+        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .await;
     let output = staged.outcome.unwrap();
     assert_eq!((output.inserted, output.replaced), (1, 2));
     assert_eq!(output.removals.len(), 2);
@@ -456,7 +460,11 @@ async fn populated_insert_only_does_not_remove_and_all_replaced_emits_only_repla
         (&[("a", "new"), ("b", "new")][..], (0, 2)),
     ] {
         let mut spool = fx.spool(&[input]);
-        let output = base.stage(&mut spool, &no_cancel).await.outcome.unwrap();
+        let output = base
+            .stage(&mut spool, WriterLimits::default(), &no_cancel)
+            .await
+            .outcome
+            .unwrap();
         assert_eq!((output.inserted, output.replaced), counts);
         assert_eq!(output.removals.len(), usize::from(counts.1 > 0));
         assert_eq!(physical_output(&output.additions).len(), input.len());
@@ -474,7 +482,9 @@ async fn identical_live_ids_in_different_files_fail_before_staging() {
         .await
         .unwrap();
     let mut spool = fx.spool(&[&[("new", "not matched"), ("a", "replacement")]]);
-    let staged = base.stage(&mut spool, &no_cancel).await;
+    let staged = base
+        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .await;
     assert!(matches!(
         staged.outcome,
         Err(Error::DuplicateLiveMatch { input_row: 1, .. })
@@ -502,7 +512,9 @@ async fn live_match_without_row_id_fails_closed() {
         .await
         .unwrap();
     let mut spool = fx.spool(&[&[("a", "replacement")]]);
-    let staged = base.stage(&mut spool, &no_cancel).await;
+    let staged = base
+        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .await;
     assert!(matches!(
         staged.outcome,
         Err(Error::RewriteCoverage {
@@ -531,7 +543,9 @@ async fn cancellation_after_rollover_returns_all_paths_and_closes_the_writer() {
         }
     };
     let mut spool = fx.spool(&[&[("a", "first")], &[("b", "second")], &[("c", "third")]]);
-    let staged = base.stage(&mut spool, &check).await;
+    let staged = base
+        .stage(&mut spool, WriterLimits::default(), &check)
+        .await;
     assert!(cancelled.get());
     assert!(matches!(staged.outcome, Err(Error::AttemptCancelled)));
     assert_eq!(staged.paths.len(), 2);
@@ -560,7 +574,9 @@ async fn late_replay_error_returns_the_partial_output_path_without_publication()
     ipc.write(&first).unwrap();
     ipc.finish().unwrap();
     drop(ipc);
-    let staged = base.stage(&mut spool, &no_cancel).await;
+    let staged = base
+        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .await;
     assert!(matches!(
         staged.outcome,
         Err(Error::RewriteCoverage {
@@ -608,7 +624,11 @@ async fn staging_uses_the_nonzero_default_spec_with_void_fields() {
         .await
         .unwrap();
     let mut spool = fx.spool(&[&[("a", "first")]]);
-    let staged = base.stage(&mut spool, &no_cancel).await.outcome.unwrap();
+    let staged = base
+        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .await
+        .outcome
+        .unwrap();
     assert_eq!(staged.additions.len(), 1);
     assert_eq!(staged.additions[0].partition().fields(), &[None]);
     spool.close().unwrap();

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use futures::FutureExt;
 use iceberg::{Catalog, Error as IcebergError, ErrorKind, TableIdent};
 use tokio::runtime::Handle;
@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, oneshot};
 
 use crate::binding::Binding;
 use crate::scratch::Scratch;
-use crate::{Error, Result};
+use crate::{Error, Limit, Result};
 
 mod guard;
 mod rewrite;
@@ -31,6 +31,82 @@ pub struct PostResult {
     pub replaced: u64,
     /// ID of the committed snapshot.
     pub snapshot_id: i64,
+}
+
+/// Opt-in limits that make an attempt fail early with [`Error::LimitExceeded`].
+///
+/// The default is unlimited. Limits are guard rails for measurable inputs, not
+/// hard guarantees: they are not an RSS cap or a disk quota, and they do not
+/// bound memory used by the reader, Iceberg, Parquet or the allocator. Use a
+/// quota-controlled scratch volume and process-level limits for enforcement.
+///
+/// This type is `#[non_exhaustive]`, so build it from [`WriterLimits::default`]
+/// with the `with_*` methods. Apply it with [`ItemWriter::with_limits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriterLimits {
+    /// Maximum bytes of attempt scratch: the Arrow IPC stream plus the SQLite
+    /// index file and any journal or WAL file, read from file metadata.
+    ///
+    /// Checked after each spooled batch, after the spool is finished, and once
+    /// more after live rows are matched and before rewrite output begins. It
+    /// is approximate between those checkpoints: one batch (and its index
+    /// growth) can overshoot the limit before it is detected. A failure
+    /// removes the attempt scratch like any other pre-publication error.
+    pub max_scratch_bytes: Option<u64>,
+    /// Maximum [`RecordBatch::get_array_memory_size`] of one nonempty input
+    /// batch, checked right after the reader returns it and before it is
+    /// normalized or spooled.
+    ///
+    /// This measures Arrow buffer capacity, so buffers shared with other
+    /// batches or sliced from a larger allocation can be over-counted. It is
+    /// not an RSS cap: normalization makes an additional copy of the batch.
+    pub max_batch_bytes: Option<usize>,
+}
+
+impl WriterLimits {
+    /// Limit attempt scratch bytes; see [`WriterLimits::max_scratch_bytes`].
+    #[must_use]
+    pub fn with_max_scratch_bytes(mut self, bytes: u64) -> Self {
+        self.max_scratch_bytes = Some(bytes);
+        self
+    }
+
+    /// Limit the Arrow memory of one input batch; see [`WriterLimits::max_batch_bytes`].
+    #[must_use]
+    pub fn with_max_batch_bytes(mut self, bytes: usize) -> Self {
+        self.max_batch_bytes = Some(bytes);
+        self
+    }
+
+    pub(crate) fn check_batch(&self, batch: &RecordBatch) -> Result<()> {
+        let observed = batch.get_array_memory_size();
+        match self.max_batch_bytes {
+            Some(configured) if batch.num_rows() > 0 && observed > configured => {
+                Err(Error::LimitExceeded {
+                    limit: Limit::BatchBytes,
+                    configured: u64::try_from(configured).unwrap_or(u64::MAX),
+                    observed: u64::try_from(observed).unwrap_or(u64::MAX),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_scratch(&self, scratch: &Scratch) -> Result<()> {
+        let Some(configured) = self.max_scratch_bytes else {
+            return Ok(());
+        };
+        let observed = scratch.bytes()?;
+        if observed > configured {
+            return Err(Error::LimitExceeded {
+                limit: Limit::ScratchBytes,
+                configured,
+                observed,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The exclusive in-process owner of writes to one physical Item table.
@@ -55,6 +131,7 @@ pub struct PostResult {
 pub struct ItemWriter {
     config: Arc<AttemptConfig>,
     owner: Arc<Mutex<OwnerState>>,
+    limits: WriterLimits,
 }
 
 impl std::fmt::Debug for ItemWriter {
@@ -96,7 +173,21 @@ impl ItemWriter {
                 events: tests::AttemptEvents::default(),
             }),
             owner: Arc::new(Mutex::new(OwnerState::Ready)),
+            limits: WriterLimits::default(),
         }
+    }
+
+    /// Apply opt-in [`WriterLimits`] to every later post of this owner.
+    ///
+    /// A post that exceeds a limit fails with [`Error::LimitExceeded`] before
+    /// publication: no snapshot is added, unpublished data files and attempt
+    /// scratch are removed, and the owner stays ready. Limits are off by
+    /// default and are not hard memory or disk guarantees; see
+    /// [`WriterLimits`] for what is measured and when.
+    #[must_use]
+    pub fn with_limits(mut self, limits: WriterLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Insert new Items and fully replace matching IDs in one snapshot.
@@ -135,6 +226,7 @@ impl ItemWriter {
         let runtime =
             Handle::try_current().map_err(|source| Error::AttemptRuntime(Box::new(source)))?;
         let config = Arc::clone(&self.config);
+        let limits = self.limits;
         let (reply, result) = oneshot::channel();
         thread::Builder::new()
             .name("icestac-attempt".into())
@@ -143,7 +235,7 @@ impl ItemWriter {
                 // A Tokio mutex doesn't poison on unwind. Never mark the
                 // owner ready until the attempt and its teardown have stopped.
                 *owner = OwnerState::Blocked;
-                let result = runtime.block_on(config.run(input, &reply));
+                let result = runtime.block_on(config.run(input, limits, &reply));
                 *owner = match &result {
                     Err(Error::CommitUnknown { source, .. }) => {
                         OwnerState::CommitUnknown(Arc::clone(source))
@@ -164,6 +256,7 @@ impl AttemptConfig {
     async fn run(
         &self,
         mut input: impl RecordBatchReader,
+        limits: WriterLimits,
         reply: &oneshot::Sender<Result<PostResult>>,
     ) -> Result<PostResult> {
         let check_cancelled = || {
@@ -230,16 +323,21 @@ impl AttemptConfig {
                 check_cancelled()?;
                 let Some(batch) = batch else { break };
                 let batch = batch.map_err(Error::Reader)?;
+                limits.check_batch(&batch)?;
                 let normalized = binding.normalize(&batch);
                 check_cancelled()?;
                 let written = scratch.push(&normalized?);
                 check_cancelled()?;
                 written?;
+                limits.check_scratch(&scratch)?;
             }
             check_cancelled()?;
             scratch.finish()?;
+            limits.check_scratch(&scratch)?;
+            // The key scan grows the index, so staging checks the limit once
+            // more after matching and before any rewrite output.
             let rewrite::Staging { outcome, paths } =
-                base.stage(&mut scratch, &check_cancelled).await;
+                base.stage(&mut scratch, limits, &check_cancelled).await;
             let result = match outcome {
                 Err(error) => Err(error),
                 Ok(rewrite::Staged {

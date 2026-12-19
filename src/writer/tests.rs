@@ -548,6 +548,7 @@ async fn unwinding_blocks_followers_without_catalog_or_reader_access() {
 
 mod integration;
 mod lifecycle;
+mod limits;
 
 #[test]
 fn no_runtime_fails_before_starting_work() {

@@ -503,3 +503,34 @@ fn close_releases_unfinished_handles_and_only_removes_its_own_directory() {
     assert_eq!(fs::read(sentinel).unwrap(), b"keep");
     sibling.close().unwrap();
 }
+
+#[test]
+fn bytes_sum_the_spool_and_index_files_of_this_attempt_only() {
+    let root = tempdir().unwrap();
+    let unrelated = root.path().join("unrelated");
+    fs::write(&unrelated, vec![0_u8; 100_000]).unwrap();
+    let storage = storage();
+    let mut scratch = Scratch::new(root.path(), Arc::clone(&storage)).unwrap();
+    let dir = scratch.path().to_path_buf();
+    let file_len = |name| fs::metadata(dir.join(name)).unwrap().len();
+
+    let fresh = scratch.bytes().unwrap();
+    assert_eq!(fresh, file_len(IPC_NAME) + file_len(INDEX_NAME));
+    assert!(fresh < 100_000);
+
+    scratch.push(&batch(&storage, &["a", "b", "c"])).unwrap();
+    let pushed = scratch.bytes().unwrap();
+    assert!(pushed > fresh, "{pushed} <= {fresh}");
+    assert_eq!(pushed, file_len(IPC_NAME) + file_len(INDEX_NAME));
+
+    scratch.finish().unwrap();
+    assert!(scratch.bytes().unwrap() > pushed);
+
+    // A hot journal counts, and a vanished one does not break measurement.
+    let journal = scratch.path().join("ids.sqlite-journal");
+    fs::write(&journal, [0_u8; 7]).unwrap();
+    let with_journal = scratch.bytes().unwrap();
+    fs::remove_file(&journal).unwrap();
+    assert_eq!(scratch.bytes().unwrap() + 7, with_journal);
+    scratch.close().unwrap();
+}

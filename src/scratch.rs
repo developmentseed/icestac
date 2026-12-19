@@ -1,6 +1,7 @@
 //! Attempt-local, disk-backed storage for normalized input.
 
-use std::fs::File;
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use arrow_array::{RecordBatch, cast::AsArray};
@@ -19,6 +20,8 @@ use std::fs::File as Spool;
 
 const IPC_NAME: &str = "rows.arrow";
 const INDEX_NAME: &str = "ids.sqlite";
+// Present only while SQLite has an open transaction or uses WAL mode.
+const INDEX_SIDECARS: [&str; 2] = ["ids.sqlite-journal", "ids.sqlite-wal"];
 
 /// A fresh spool and index owned by one attempt. Call `close` even after a failure.
 pub(crate) struct Scratch {
@@ -224,6 +227,30 @@ impl Scratch {
     /// The directory owned by this attempt, not the caller's scratch root.
     pub(crate) fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Current length of the IPC stream and index files, including any journal or WAL.
+    ///
+    /// Reads file metadata for this attempt's own files only. Bytes that SQLite
+    /// still holds in its page cache are not counted until written.
+    pub(crate) fn bytes(&self) -> Result<u64> {
+        let dir = self.path();
+        let mut total = 0_u64;
+        for name in [IPC_NAME, INDEX_NAME].into_iter().chain(INDEX_SIDECARS) {
+            let path = dir.join(name);
+            match fs::metadata(&path) {
+                Ok(metadata) => total = total.saturating_add(metadata.len()),
+                Err(source) if source.kind() == ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::ScratchIo {
+                        operation: "measure scratch size",
+                        path,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(total)
     }
 
     /// Release the handles and remove the owned directory, even if unfinished.

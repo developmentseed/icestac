@@ -1,4 +1,5 @@
 use std::error::Error as StdError;
+use std::fmt::{self, Display, Formatter};
 use std::io::Error as IoError;
 use std::path::PathBuf;
 
@@ -11,6 +12,27 @@ impl Error {
             path: path.map(str::to_owned),
             reason,
         }
+    }
+}
+
+/// The opt-in writer limit that an attempt exceeded.
+///
+/// See [`WriterLimits`](crate::WriterLimits) for what each limit measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Limit {
+    /// Bytes of attempt scratch: the IPC stream plus the SQLite index files.
+    ScratchBytes,
+    /// Arrow buffer memory of one input batch, before normalization.
+    BatchBytes,
+}
+
+impl Display for Limit {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ScratchBytes => "scratch",
+            Self::BatchBytes => "input batch",
+        })
     }
 }
 
@@ -143,6 +165,23 @@ pub enum Error {
         /// The underlying database error.
         #[source]
         source: Box<dyn StdError + Send + Sync>,
+    },
+
+    /// An attempt exceeded a limit that the caller opted into.
+    ///
+    /// This is an ordinary pre-publication failure: nothing was committed,
+    /// unpublished data files and attempt scratch were removed, and the owner
+    /// stays ready for the next post. The values are an approximate
+    /// measurement, not a guarantee about process memory or disk usage; see
+    /// [`WriterLimits`](crate::WriterLimits).
+    #[error("Item attempt exceeded the {limit} limit: {observed} > {configured} bytes")]
+    LimitExceeded {
+        /// The limit that was exceeded.
+        limit: Limit,
+        /// The configured maximum, in bytes.
+        configured: u64,
+        /// The measured size that exceeded it, in bytes.
+        observed: u64,
     },
 
     /// Scratch could not be initialized and cleanup also failed.

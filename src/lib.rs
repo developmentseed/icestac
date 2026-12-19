@@ -11,9 +11,9 @@ mod schema;
 mod scratch;
 mod writer;
 
-pub use error::Error;
+pub use error::{Error, Limit};
 pub use schema::item_schema;
-pub use writer::{ItemWriter, PostResult};
+pub use writer::{ItemWriter, PostResult, WriterLimits};
 
 /// A result from an icestac operation.
 pub type Result<T> = std::result::Result<T, Error>;
