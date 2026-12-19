@@ -29,11 +29,12 @@
 //! Every post prints one `scale_case=... step=...` line of `key=value` pairs.
 //! `peak_scratch_bytes` is sampled by a thread that polls file lengths about
 //! every 10 ms, so it is approximate and can miss a short-lived peak.
-//! `vmhwm_kib` is the resident-set high-water mark of this process (Linux
-//! only). The test resets it to the current RSS (`vmrss_before_kib`) before each
-//! post, so it covers the post and lazy input generation but not the peaks of
-//! earlier verification scans. Freed memory that the allocator keeps still
-//! counts toward the baseline.
+//! `vmhwm_kib` is the resident-set high-water mark of this process since it
+//! started (Linux only), like the maximum RSS that `/usr/bin/time -v` reports.
+//! It includes seeding and the verification scans of earlier posts. Use
+//! `SCALE_VERIFY=0` for a clean figure, or `SCALE_RESET_HWM=1` to reset it to
+//! the current RSS (`vmrss_before_kib`) before each post. A reset also changes what
+//! `/usr/bin/time -v` reports, because the kernel keeps one high-water mark.
 
 #[allow(dead_code)]
 mod common;
@@ -705,7 +706,7 @@ impl Harness {
         let before = live_files(&table, self.current).await;
 
         let sampler = Sampler::start(self.scratch_root().to_owned());
-        let hwm_reset = reset_peak_rss();
+        let hwm_reset = env_usize("SCALE_RESET_HWM", 0) != 0 && reset_peak_rss();
         let rss_before = status_kib("VmRSS:");
         let started = Instant::now();
         let result = self.writer.post(input).await.expect("post failed");
@@ -841,7 +842,17 @@ async fn larger_than_memory() {
     let batch = env_usize("SCALE_BATCH", 128);
     let parquet = env_string("SCALE_PARQUET", "tuned");
     let universe = FIRST_NEW + rows;
-    let params = format!("rows={rows} batch={batch} parquet={parquet}");
+    // The Arrow memory of one full input batch, as `max_batch_bytes` measures it.
+    let batch_arrow_bytes = items_with(
+        FIRST_NEW..FIRST_NEW + batch.min(rows),
+        1,
+        WIDE.id,
+        WIDE.title,
+    )
+    .get_array_memory_size();
+    let params = format!(
+        "rows={rows} batch={batch} batch_arrow_bytes={batch_arrow_bytes} parquet={parquet}"
+    );
     let mut run = Harness::new(
         "larger_than_memory",
         params,
