@@ -32,7 +32,7 @@ Resource use is measured, not guaranteed: `post` is not constant-memory and has 
 - A private scratch root on a local volume with a quota, sized at least 1.3 times the Arrow IPC size of the largest submission (measured 1.06 to 1.3, about 1.2 times `get_array_memory_size` for the long ID shape), plus headroom for longer IDs and many replaced rows. Add the usage of any other writer that shares the volume.
 - A Tokio runtime that keeps driving I/O until admitted work drains, even after a post is cancelled.
 - Exclusive ownership of the physical table by one `ItemWriter` shared between callers. For the lifetime of the owner, exclude independent owners (including table aliases), external writes and maintenance (compaction, snapshot expiry, orphan file removal).
-- Warehouse storage that can hold the removed files plus the staged files at the same time. Until you expire old snapshots, a rewritten file still occupies space.
+- Warehouse storage that can hold the removed files plus the staged files at the same time. Rewritten files keep occupying space until old snapshots are expired, which is maintenance and must happen while no owner is active.
 
 The former Python package and its Item writer have been retired. [Item behavior](docs/item-behavior.md) records behavior covered by the former Python tests and distinguishes it from the current Rust scope.
 
