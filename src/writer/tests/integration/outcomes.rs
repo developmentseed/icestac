@@ -327,3 +327,593 @@ async fn unwind_during_forwarded_update_preserves_data_and_closes_scratch() {
             .is_none()
     );
 }
+
+fn attempt_dirs(fixture: &Fixture) -> Vec<PathBuf> {
+    paths(fixture.scratch.path())
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn staged_files(root: &Path, seeded: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<PathBuf> {
+    files_under(root)
+        .into_keys()
+        .filter(|path| !seeded.contains_key(path) && path.extension().unwrap() == "parquet")
+        .collect()
+}
+
+/// `a` and `b` share one data file and `c` has another. Returns the owner,
+/// the table at that point and the exact files written so far.
+async fn populated(fixture: &Fixture) -> (ItemWriter, Table, PathBuf, BTreeMap<PathBuf, Vec<u8>>) {
+    fixture.create(fixture.creation()).await;
+    let owner = fixture.writer();
+    post(&owner, &[("a", "a0.tif"), ("b", "b0.tif")]).await;
+    post(&owner, &[("c", "c0.tif")]).await;
+    let table = reload(fixture).await;
+    let root = PathBuf::from(table.metadata().location());
+    let files = files_under(&root);
+    (owner, table, root, files)
+}
+
+#[tokio::test]
+async fn definite_conflict_deletes_staged_data_and_scratch_before_the_follower_is_admitted() {
+    let fixture = Fixture::new().await;
+    let (seed_owner, base, root, seeded) = populated(&fixture).await;
+    let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
+    let writer = fixture.writer_with(recorded.clone());
+    let (gate, staged, release) = Gate::new();
+    *writer.config.events.before_commit.lock().unwrap() = Some(gate);
+    let (close_gate, closing, release_close) = Gate::new();
+    *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
+    let mut stale = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[
+        ("a", "stale.tif"),
+        ("d", "stale.tif"),
+    ]))))));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(stale.as_mut().poll(&mut cx).is_pending());
+    timeout(WATCHDOG, staged).await.unwrap().unwrap();
+    let [dir]: [PathBuf; 1] = attempt_dirs(&fixture).try_into().unwrap();
+    let staged_paths = staged_files(&root, &seeded);
+    assert!(!staged_paths.is_empty());
+
+    // Another owner wins the base while the stale attempt is staged.
+    let winner = post(&seed_owner, &[("a", "winner.tif")]).await;
+    let mut expected = files_under(&root);
+    for path in &staged_paths {
+        assert!(expected.remove(path).is_some());
+    }
+    let (closed, kept, files) = (dir.clone(), staged_paths.clone(), expected.clone());
+    let root_at_admission = root.clone();
+    let mut input = reader(std::iter::once(Ok(payload(&[
+        ("a", "follower.tif"),
+        ("e", "follower.tif"),
+    ]))));
+    input.on_schema = Box::new(move || {
+        assert_scratch_closed(&closed);
+        assert!(kept.iter().all(|path| !path.exists()));
+        assert_eq!(files_under(&root_at_admission), files);
+    });
+    let mut follower = Box::pin(writer.post(input));
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    release.send(()).unwrap();
+    timeout(WATCHDOG, closing).await.unwrap().unwrap();
+
+    // Cleanup removed exactly the staged files and nothing else, but the
+    // scratch directory and the owner guard are still held.
+    assert_eq!(files_under(&root), expected);
+    assert!(dir.is_dir());
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    assert!(writer.owner.try_lock().is_err());
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(recorded.calls().1, vec![]);
+    let at_gate = reload(&fixture).await;
+    assert_eq!(
+        at_gate.metadata().current_snapshot_id(),
+        Some(winner.snapshot_id)
+    );
+    release_close.send(()).unwrap();
+
+    let error = timeout(WATCHDOG, stale).await.unwrap().unwrap_err();
+    assert!(matches!(error, Error::CommitConflict { table, .. } if table == fixture.ident));
+    let commit = timeout(WATCHDOG, follower).await.unwrap().unwrap();
+    let table = reload(&fixture).await;
+    assert_commit(&table, &commit, Some(winner.snapshot_id), (1, 1));
+    assert_eq!(table.metadata().snapshots().len(), 4);
+    assert_values(
+        &table,
+        &scan_snapshot(&table, commit.snapshot_id).await,
+        &[
+            ("a", "follower.tif"),
+            ("b", "b0.tif"),
+            ("c", "c0.tif"),
+            ("e", "follower.tif"),
+        ],
+    );
+    assert_values(
+        &table,
+        &scan_snapshot(&table, winner.snapshot_id).await,
+        &[("a", "winner.tif"), ("b", "b0.tif"), ("c", "c0.tif")],
+    );
+    let base_snapshot = base.metadata().current_snapshot_id().unwrap();
+    assert_values(
+        &table,
+        &scan_snapshot(&table, base_snapshot).await,
+        &[("a", "a0.tif"), ("b", "b0.tif"), ("c", "c0.tif")],
+    );
+    for (path, bytes) in &expected {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+    // Only the follower forwarded an update; the stale one stopped at refresh.
+    assert_eq!(recorded.calls().1.len(), 1);
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}
+
+#[tokio::test]
+async fn data_deletion_failure_keeps_the_outcome_and_removes_only_known_unpublished_files() {
+    for conflict in [true, false] {
+        let fixture = Fixture::new().await;
+        let mut creation = fixture.creation();
+        // One output file per batch, so one attempt stages several files.
+        creation
+            .properties
+            .insert("write.target-file-size-bytes".into(), "1".into());
+        fixture.create(creation).await;
+        let seed_owner = fixture.writer();
+        seed_owner
+            .post(reader(
+                [
+                    Ok(payload(&[("a", "a0.tif")])),
+                    Ok(payload(&[("b", "b0.tif")])),
+                ]
+                .into_iter(),
+            ))
+            .await
+            .unwrap();
+        let base = reload(&fixture).await;
+        let root = PathBuf::from(base.metadata().location());
+        let seeded = files_under(&root);
+        let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
+        let writer = fixture.writer_with(recorded.clone());
+        let (gate, staged, release) = Gate::new();
+        *writer.config.events.before_commit.lock().unwrap() = Some(gate);
+        let (close_gate, closing, release_close) = Gate::new();
+        *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
+        let batches = [
+            Ok(payload(&[("a", "stale-a.tif")])),
+            Ok(payload(&[("b", "stale-b.tif")])),
+            Ok(payload(&[("d", "stale-d.tif")])),
+        ];
+        let mut stale = Box::pin(writer.post(reader(batches.into_iter())));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stale.as_mut().poll(&mut cx).is_pending());
+        timeout(WATCHDOG, staged).await.unwrap().unwrap();
+        let [dir]: [PathBuf; 1] = attempt_dirs(&fixture).try_into().unwrap();
+        let staged_paths = staged_files(&root, &seeded);
+        assert!(staged_paths.len() >= 2, "{staged_paths:?}");
+
+        // Make the first unpublished file undeletable: a non-empty directory
+        // now occupies its path.
+        let stuck = &staged_paths[0];
+        fs::remove_file(stuck).unwrap();
+        fs::create_dir(stuck).unwrap();
+        fs::write(stuck.join("occupant"), b"occupant").unwrap();
+        let winner = conflict.then(|| post(&seed_owner, &[("z", "winner.tif")]));
+        let winner = match winner {
+            Some(post) => Some(post.await),
+            None => None,
+        };
+        let mut expected = files_under(&root);
+        for path in &staged_paths[1..] {
+            assert!(expected.remove(path).is_some());
+        }
+        let mut stale = Some(stale);
+        if !conflict {
+            // Cancel at the last checkpoint instead of losing a race.
+            drop(stale.take());
+        }
+        release.send(()).unwrap();
+        timeout(WATCHDOG, closing).await.unwrap().unwrap();
+
+        // Removal of the stuck path failed, every other staged file is gone,
+        // and neither published data, manifests nor the stuck path's occupant moved.
+        assert_eq!(files_under(&root), expected);
+        assert_eq!(fs::read(stuck.join("occupant")).unwrap(), b"occupant");
+        assert!(dir.is_dir());
+        assert_eq!(recorded.calls().1, vec![]);
+        release_close.send(()).unwrap();
+        if let Some(stale) = stale {
+            let error = timeout(WATCHDOG, stale).await.unwrap().unwrap_err();
+            assert!(matches!(error, Error::CommitConflict { table, .. } if table == fixture.ident));
+        }
+
+        // Definite failure and cancellation both leave the owner ready.
+        let commit = post(&writer, &[("a", "after.tif")]).await;
+        let table = reload(&fixture).await;
+        let parent = winner.map_or(base.metadata().current_snapshot_id().unwrap(), |w| {
+            w.snapshot_id
+        });
+        assert_commit(&table, &commit, Some(parent), (0, 1));
+        assert_eq!(
+            table.metadata().snapshots().len(),
+            2 + usize::from(conflict)
+        );
+        let mut values = vec![("a", "after.tif"), ("b", "b0.tif")];
+        if conflict {
+            values.push(("z", "winner.tif"));
+        }
+        assert_values(
+            &table,
+            &scan_snapshot(&table, commit.snapshot_id).await,
+            &values,
+        );
+        for (path, bytes) in &seeded {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+        assert_eq!(fs::read(stuck.join("occupant")).unwrap(), b"occupant");
+        assert_directory_entries(fixture.scratch.path(), &[]);
+    }
+}
+
+#[tokio::test]
+async fn scratch_cleanup_failure_keeps_the_original_outcome_and_owner_state() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        ReaderError,
+        Unknown { applied: bool },
+    }
+    for case in [
+        Case::ReaderError,
+        Case::Unknown { applied: false },
+        Case::Unknown { applied: true },
+    ] {
+        let fixture = Fixture::new().await;
+        let keep = fixture.scratch.path().join("keep");
+        fs::write(&keep, "unrelated").unwrap();
+        let (seed_owner, base, root, seeded) = populated(&fixture).await;
+        drop(seed_owner);
+        let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
+        let writer = fixture.writer_with(recorded.clone());
+        let (gate, closing, release) = Gate::new();
+        *writer.config.events.before_close.lock().unwrap() = Some(gate);
+        let late = ArrowError::ExternalError(Box::new(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "test producer disconnected",
+        )));
+        let batches: Vec<Batch> = match case {
+            Case::ReaderError => vec![Ok(payload(&[("a", "a1.tif")])), Err(late)],
+            Case::Unknown { applied } => {
+                let source = IcebergError::new(ErrorKind::Unexpected, "fixture lost reply")
+                    .with_retryable(true);
+                recorded.fault_next_update(if applied {
+                    UpdateFault::AfterApply(source)
+                } else {
+                    UpdateFault::BeforeApply(source)
+                });
+                vec![Ok(payload(&[("a", "a1.tif"), ("d", "d1.tif")]))]
+            }
+        };
+        let mut active = Box::pin(writer.post(reader(batches.into_iter())));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(active.as_mut().poll(&mut cx).is_pending());
+        timeout(WATCHDOG, closing).await.unwrap().unwrap();
+        let [dir]: [PathBuf; 1] = attempt_dirs(&fixture).try_into().unwrap();
+        let at_gate = files_under(&root);
+
+        // Teardown now fails: its exact path is a file, and the real
+        // directory has moved aside under another name.
+        let moved = fixture.scratch.path().join("fixture-moved-scratch");
+        fs::rename(&dir, &moved).unwrap();
+        fs::write(&dir, b"fixture sentinel").unwrap();
+        release.send(()).unwrap();
+        let result = timeout(WATCHDOG, active).await.unwrap();
+
+        match case {
+            Case::ReaderError => assert!(
+                matches!(&result, Err(Error::Reader(ArrowError::ExternalError(source)))
+                    if source.downcast_ref::<io::Error>().unwrap().kind() == io::ErrorKind::BrokenPipe),
+                "{result:?}"
+            ),
+            Case::Unknown { .. } => assert!(
+                matches!(&result, Err(Error::CommitUnknown { source, .. })
+                    if source.message() == "fixture lost reply"),
+                "{result:?}"
+            ),
+        }
+        // The failed removal touched nothing: handles are closed, the moved
+        // files and the sentinel survive, and no sibling entry was deleted.
+        assert_eq!(fs::read(&dir).unwrap(), b"fixture sentinel");
+        assert_eq!(files_under(&moved).len(), 2);
+        assert_no_descriptors(&moved);
+        assert_eq!(paths(fixture.scratch.path()), {
+            let mut entries = vec![dir.clone(), keep.clone(), moved.clone()];
+            entries.sort();
+            entries
+        });
+        assert_eq!(fs::read(&keep).unwrap(), b"unrelated");
+        let after = files_under(&root);
+        let added: Vec<_> = after
+            .keys()
+            .filter(|path| !at_gate.contains_key(*path))
+            .collect();
+        for (path, bytes) in &at_gate {
+            assert_eq!(&after[path], bytes, "{}", path.display());
+        }
+        let current = reload(&fixture).await;
+        match case {
+            Case::ReaderError => {
+                assert!(added.is_empty());
+                assert_eq!(current.metadata(), base.metadata());
+                // Cleanup trouble does not block the owner.
+                assert!(matches!(
+                    *writer.owner.try_lock().unwrap(),
+                    OwnerState::Ready
+                ));
+                let commit = post(&writer, &[("c", "c1.tif")]).await;
+                let table = reload(&fixture).await;
+                let parent = base.metadata().current_snapshot_id();
+                assert_commit(&table, &commit, parent, (0, 1));
+            }
+            Case::Unknown { applied } => {
+                assert!(matches!(
+                    *writer.owner.try_lock().unwrap(),
+                    OwnerState::CommitUnknown(_)
+                ));
+                assert!(matches!(
+                    writer.post(untouched_reader()).await,
+                    Err(Error::AttemptBlocked(_))
+                ));
+                // The commit already ran when teardown started, so a published
+                // update's metadata file is part of `at_gate`.
+                assert!(added.is_empty());
+                let published: Vec<_> = at_gate
+                    .keys()
+                    .filter(|path| {
+                        !seeded.contains_key(*path)
+                            && path.to_string_lossy().ends_with(".metadata.json")
+                    })
+                    .collect();
+                assert_eq!(published.len(), usize::from(applied));
+                if applied {
+                    assert_eq!(current.metadata().snapshots().len(), 3);
+                } else {
+                    assert_eq!(current.metadata(), base.metadata());
+                }
+                // Staged data stays whatever the cleanup state is.
+                assert!(!staged_files(&root, &seeded).is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_outcome_on_a_populated_table_preserves_every_file_and_the_evidence() {
+    for (applied, drop_waiter) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new().await;
+        let (seed_owner, base, root, seeded) = populated(&fixture).await;
+        drop(seed_owner);
+        let base_snapshot = base.metadata().current_snapshot_id().unwrap();
+        let base_rows = scan_snapshot(&base, base_snapshot).await;
+        let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
+        let writer = fixture.writer_with(recorded.clone());
+        let source =
+            IcebergError::new(ErrorKind::Unexpected, "fixture lost reply").with_retryable(true);
+        recorded.fault_next_update(if applied {
+            UpdateFault::AfterApply(source)
+        } else {
+            UpdateFault::BeforeApply(source)
+        });
+        let (entered, release) = recorded.pause_next_update();
+        let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[
+            ("a", "a1.tif"),
+            ("d", "d1.tif"),
+        ]))))));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(active.as_mut().poll(&mut cx).is_pending());
+        timeout(WATCHDOG, entered).await.unwrap().unwrap();
+        let [dir]: [PathBuf; 1] = attempt_dirs(&fixture).try_into().unwrap();
+        let pending = files_under(&root);
+        let staged = staged_files(&root, &seeded);
+        // Rewrite output: one file with the replacement, the survivor and the insert.
+        assert!(!staged.is_empty());
+        let mut follower = Box::pin(writer.post(untouched_reader()));
+        assert!(follower.as_mut().poll(&mut cx).is_pending());
+        if drop_waiter {
+            drop(active);
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            let error = timeout(WATCHDOG, active).await.unwrap().unwrap_err();
+            assert!(matches!(error, Error::CommitUnknown { table, source }
+                if table == fixture.ident && source.message() == "fixture lost reply"));
+        }
+        assert!(matches!(
+            timeout(WATCHDOG, follower).await.unwrap(),
+            Err(Error::AttemptBlocked(_))
+        ));
+        assert!(matches!(
+            *writer.owner.try_lock().unwrap(),
+            OwnerState::CommitUnknown(_)
+        ));
+        assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recorded.calls(),
+            (vec![fixture.ident.clone(); 2], vec![fixture.ident.clone()])
+        );
+
+        // Every byte present at the outcome is still there. An applied
+        // update contributes only its metadata file.
+        assert_scratch_closed(&dir);
+        assert_directory_entries(fixture.scratch.path(), &[]);
+        let after = files_under(&root);
+        for (path, bytes) in &pending {
+            assert_eq!(&after[path], bytes, "{}", path.display());
+        }
+        let added: Vec<_> = after
+            .keys()
+            .filter(|path| !pending.contains_key(*path))
+            .collect();
+        assert_eq!(added.len(), usize::from(applied), "{added:?}");
+
+        let current = reload(&fixture).await;
+        // History reads the same before and after, whatever the outcome.
+        let history = scan_snapshot(&current, base_snapshot).await;
+        assert_values(
+            &current,
+            &history,
+            &[("a", "a0.tif"), ("b", "b0.tif"), ("c", "c0.tif")],
+        );
+        for id in ["a", "b", "c"] {
+            assert_eq!(
+                (&history[id].path, history[id].id, history[id].sequence),
+                (
+                    &base_rows[id].path,
+                    base_rows[id].id,
+                    base_rows[id].sequence
+                )
+            );
+        }
+        if applied {
+            let snapshot = current.metadata().current_snapshot().unwrap();
+            assert_eq!(current.metadata().snapshots().len(), 3);
+            assert_eq!(snapshot.parent_snapshot_id(), Some(base_snapshot));
+            let rows = scan_snapshot(&current, snapshot.snapshot_id()).await;
+            assert_values(
+                &current,
+                &rows,
+                &[
+                    ("a", "a1.tif"),
+                    ("b", "b0.tif"),
+                    ("c", "c0.tif"),
+                    ("d", "d1.tif"),
+                ],
+            );
+            let sequence = snapshot.sequence_number();
+            assert_eq!(rows["a"].id, base_rows["a"].id);
+            assert_eq!(rows["a"].sequence, sequence);
+            assert_eq!(rows["d"].sequence, sequence);
+            assert!(base_rows.values().all(|row| row.id != rows["d"].id));
+            assert_eq!(rows["c"].path, base_rows["c"].path);
+            for id in ["b", "c"] {
+                assert_eq!(
+                    (rows[id].id, rows[id].sequence),
+                    (base_rows[id].id, base_rows[id].sequence)
+                );
+            }
+            for row in ["a", "b", "d"] {
+                assert!(staged.contains(&PathBuf::from(&rows[row].path)));
+            }
+        } else {
+            assert_eq!(current.metadata(), base.metadata());
+            assert_eq!(files_under(&root).len(), pending.len());
+            assert!(staged.iter().all(|path| path.is_file()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropped_waiter_in_a_successful_commit_leaves_exact_history_for_a_replacing_follower() {
+    let fixture = Fixture::new().await;
+    let (seed_owner, base, root, seeded) = populated(&fixture).await;
+    drop(seed_owner);
+    let base_snapshot = base.metadata().current_snapshot_id().unwrap();
+    let base_rows = scan_snapshot(&base, base_snapshot).await;
+    let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
+    let writer = fixture.writer_with(recorded.clone());
+    let (entered, release) = recorded.pause_next_update();
+    let mut first = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[
+        ("a", "a1.tif"),
+        ("d", "d1.tif"),
+    ]))))));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    timeout(WATCHDOG, entered).await.unwrap().unwrap();
+    let [dir]: [PathBuf; 1] = attempt_dirs(&fixture).try_into().unwrap();
+    let pending = files_under(&root);
+    assert!(!staged_files(&root, &seeded).is_empty());
+    let mut input = reader(std::iter::once(Ok(payload(&[("a", "a2.tif")]))));
+    let (closed, root_at_admission, at_admission) = (dir.clone(), root.clone(), pending.clone());
+    input.on_schema = Box::new(move || {
+        assert_scratch_closed(&closed);
+        // The in-flight commit finished (and published its metadata) first.
+        let now = files_under(&root_at_admission);
+        for (path, bytes) in &at_admission {
+            assert_eq!(&now[path], bytes, "{}", path.display());
+        }
+        assert_eq!(now.len(), at_admission.len() + 1);
+    });
+    let mut follower = Box::pin(writer.post(input));
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    drop(first);
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    assert!(dir.is_dir());
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        reload(&fixture).await.metadata().current_snapshot_id(),
+        Some(base_snapshot)
+    );
+    release.send(()).unwrap();
+
+    let commit = timeout(WATCHDOG, follower).await.unwrap().unwrap();
+    let table = reload(&fixture).await;
+    let latest = table.metadata().current_snapshot().unwrap();
+    let middle = table
+        .metadata()
+        .snapshot_by_id(latest.parent_snapshot_id().unwrap())
+        .unwrap();
+    assert_eq!(middle.parent_snapshot_id(), Some(base_snapshot));
+    assert_commit(&table, &commit, Some(middle.snapshot_id()), (0, 1));
+    assert_eq!(table.metadata().snapshots().len(), 4);
+
+    let first_rows = scan_snapshot(&table, middle.snapshot_id()).await;
+    assert_values(
+        &table,
+        &first_rows,
+        &[
+            ("a", "a1.tif"),
+            ("b", "b0.tif"),
+            ("c", "c0.tif"),
+            ("d", "d1.tif"),
+        ],
+    );
+    let rows = scan_snapshot(&table, commit.snapshot_id).await;
+    assert_values(
+        &table,
+        &rows,
+        &[
+            ("a", "a2.tif"),
+            ("b", "b0.tif"),
+            ("c", "c0.tif"),
+            ("d", "d1.tif"),
+        ],
+    );
+    // `a` keeps its row ID through both replacements and takes each commit's
+    // sequence number; everything else keeps its lineage.
+    assert_eq!(first_rows["a"].id, base_rows["a"].id);
+    assert_eq!(rows["a"].id, base_rows["a"].id);
+    assert_eq!(first_rows["a"].sequence, middle.sequence_number());
+    assert_eq!(rows["a"].sequence, latest.sequence_number());
+    for id in ["b", "c"] {
+        assert_eq!(
+            (rows[id].id, rows[id].sequence),
+            (base_rows[id].id, base_rows[id].sequence)
+        );
+    }
+    assert_eq!(
+        (rows["d"].id, rows["d"].sequence),
+        (first_rows["d"].id, first_rows["d"].sequence)
+    );
+    let history = scan_snapshot(&table, base_snapshot).await;
+    assert_values(
+        &table,
+        &history,
+        &[("a", "a0.tif"), ("b", "b0.tif"), ("c", "c0.tif")],
+    );
+    // Seed data and the first commit's staged data keep their exact bytes.
+    let after = files_under(&root);
+    for (path, bytes) in seeded.iter().chain(&pending) {
+        assert_eq!(&after[path], bytes, "{}", path.display());
+    }
+    assert_eq!(recorded.calls().1.len(), 2);
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}

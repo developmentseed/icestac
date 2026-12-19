@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -205,9 +205,14 @@ impl Gate {
     }
 }
 
+type ScratchHook = Box<dyn FnOnce(&mut Scratch) + Send>;
+
 #[derive(Default)]
 pub(super) struct AttemptEvents {
     loads: AtomicUsize,
+    // Runs on the attempt thread right after scratch setup, so a test can arm
+    // its spool or index before the first batch.
+    scratch: StdMutex<Option<ScratchHook>>,
     before_commit: StdMutex<Option<Gate>>,
     before_close: StdMutex<Option<Gate>>,
 }
@@ -215,6 +220,13 @@ pub(super) struct AttemptEvents {
 impl AttemptEvents {
     pub(super) fn loading(&self) {
         self.loads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn scratch_created(&self, scratch: &mut Scratch) {
+        let hook = self.scratch.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(scratch);
+        }
     }
 
     pub(super) fn committing(&self) {
@@ -339,6 +351,54 @@ fn assert_directory_entries(root: &Path, expected: &[PathBuf]) {
         .collect();
     paths.sort();
     assert_eq!(paths, expected);
+}
+
+/// Every file below `root` with its bytes, for exact before/after comparisons.
+fn files_under(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return files,
+        Err(error) => panic!("cannot list {}: {error}", root.display()),
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    files
+}
+
+/// On Linux, no descriptor (including one to an unlinked file) points into `dir`.
+fn assert_no_descriptors(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = dir
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(dir.file_name().unwrap());
+        for fd in fs::read_dir("/proc/self/fd").unwrap() {
+            if let Ok(target) = fs::read_link(fd.unwrap().path()) {
+                assert!(
+                    !target.starts_with(&dir),
+                    "scratch descriptor left open: {target:?}"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+/// The attempt directory is gone and nothing still holds one of its files.
+fn assert_scratch_closed(dir: &Path) {
+    assert!(!dir.exists(), "scratch directory remains: {dir:?}");
+    assert_no_descriptors(dir);
 }
 
 #[tokio::test]
@@ -487,6 +547,7 @@ async fn unwinding_blocks_followers_without_catalog_or_reader_access() {
 }
 
 mod integration;
+mod lifecycle;
 
 #[test]
 fn no_runtime_fails_before_starting_work() {

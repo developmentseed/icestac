@@ -218,6 +218,8 @@ impl AttemptConfig {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        self.events.scratch_created(&mut scratch);
 
         // On unwind, release the scratch resources explicitly and resume the
         // panic. Neither the scratch contents nor the owner will be reused.

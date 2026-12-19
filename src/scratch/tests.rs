@@ -248,7 +248,7 @@ fn ipc_batch_io_failure_rolls_back_pending_index_rows() {
     let dir = scratch.path().to_path_buf();
     let path = dir.join(IPC_NAME);
     // Fail a real Arrow write without filling the host disk or changing permissions.
-    *scratch.ipc.as_mut().unwrap().get_mut() = File::open(&path).unwrap();
+    scratch.spool_mut().file = File::open(&path).unwrap();
     assert!(matches!(
         scratch.push(&batch(&storage, &["second"])),
         Err(Error::ScratchIpc { operation: "write IPC batch", path: failed, source: ArrowError::IoError(..) }) if failed == path
@@ -267,7 +267,7 @@ fn ipc_finish_io_failure_leaves_only_cleanup() {
     scratch.push(&batch(&storage, &["first"])).unwrap();
     let dir = scratch.path().to_path_buf();
     let path = dir.join(IPC_NAME);
-    *scratch.ipc.as_mut().unwrap().get_mut() = File::open(&path).unwrap();
+    scratch.spool_mut().file = File::open(&path).unwrap();
     assert!(matches!(
         scratch.finish(),
         Err(Error::ScratchIpc { operation: "finish IPC stream", path: failed, source: ArrowError::IoError(..) }) if failed == path

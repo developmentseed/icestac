@@ -11,13 +11,19 @@ use tempfile::{Builder, TempDir};
 
 use crate::{Error, Result};
 
+// Tests interpose on spool writes to hold or fail them. Production writes the file directly.
+#[cfg(test)]
+pub(crate) use spool::Spool;
+#[cfg(not(test))]
+use std::fs::File as Spool;
+
 const IPC_NAME: &str = "rows.arrow";
 const INDEX_NAME: &str = "ids.sqlite";
 
 /// A fresh spool and index owned by one attempt. Call `close` even after a failure.
 pub(crate) struct Scratch {
     // Drop still releases handles before the directory if the attempt unwinds.
-    ipc: Option<StreamWriter<File>>,
+    ipc: Option<StreamWriter<Spool>>,
     db: Connection,
     dir: TempDir,
     storage: SchemaRef,
@@ -67,6 +73,8 @@ impl Scratch {
                 path: ipc_path.clone(),
                 source,
             })?;
+            #[cfg(test)]
+            let file = Spool::new(file);
             let ipc =
                 StreamWriter::try_new(file, &storage).map_err(|source| Error::ScratchIpc {
                     operation: "initialize IPC stream",
@@ -227,6 +235,61 @@ impl Scratch {
             return Err(index_error(&dir.keep(), "close scratch index", source));
         }
         close_dir(dir)
+    }
+}
+
+#[cfg(test)]
+impl Scratch {
+    /// The attempt's index connection, for fault injection.
+    pub(crate) fn index(&self) -> &Connection {
+        &self.db
+    }
+
+    /// The spool file wrapper, for holding or failing writes.
+    pub(crate) fn spool_mut(&mut self) -> &mut Spool {
+        self.ipc.as_mut().expect("spool is open").get_mut()
+    }
+}
+
+/// A spool file whose writes tests can hold or fail after real bytes land.
+#[cfg(test)]
+pub(crate) mod spool {
+    use std::fs::File;
+    use std::io::{self, Write};
+
+    type AfterWrite = Box<dyn FnMut(&mut File) -> io::Result<()> + Send>;
+
+    pub(crate) struct Spool {
+        pub(crate) file: File,
+        /// Runs after every successful inner write, on the attempt thread.
+        pub(crate) after_write: Option<AfterWrite>,
+    }
+
+    impl Spool {
+        pub(super) fn new(file: File) -> Self {
+            Self {
+                file,
+                after_write: None,
+            }
+        }
+
+        pub(crate) fn sync_data(&self) -> io::Result<()> {
+            self.file.sync_data()
+        }
+    }
+
+    impl Write for Spool {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.file.write(bytes)?;
+            if let Some(hook) = self.after_write.as_mut() {
+                hook(&mut self.file)?;
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
     }
 }
 
