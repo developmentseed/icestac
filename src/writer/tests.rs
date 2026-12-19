@@ -378,7 +378,13 @@ async fn duplicate_in_a_later_batch_rejects_the_entire_spool() {
         }
     });
     let error = writer.attempt(reader(input)).await.unwrap_err();
-    assert!(error.to_string().contains("duplicate"), "{error}");
+    assert!(matches!(
+        error,
+        Error::DuplicateId {
+            row: 2,
+            first_row: 1
+        }
+    ));
     assert_directory_entries(fixture.scratch.path(), &[]);
 }
 

@@ -184,7 +184,7 @@ pub enum Error {
 
     /// An attempt could not obtain the caller's Tokio runtime handle.
     #[error("Item attempt requires an active Tokio runtime: {0}")]
-    AttemptRuntime(#[source] tokio::runtime::TryCurrentError),
+    AttemptRuntime(#[source] Box<dyn StdError + Send + Sync>),
 
     /// The OS could not start the dedicated attempt thread.
     #[error("cannot start Item attempt worker: {0}")]
@@ -196,7 +196,7 @@ pub enum Error {
 
     /// A worker exited without reporting its outcome.
     #[error("Item attempt worker exited without an outcome: {0}")]
-    AttemptWorkerLost(#[source] tokio::sync::oneshot::error::RecvError),
+    AttemptWorkerLost(#[source] Box<dyn StdError + Send + Sync>),
 
     /// A prior attempt left this writer blocked pending reconciliation.
     #[error("Item writer for table `{0}` is blocked")]

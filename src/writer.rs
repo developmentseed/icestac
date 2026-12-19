@@ -3,7 +3,7 @@
 // Temporary until the complete writer gains its public entry point in 6e.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
@@ -57,7 +57,8 @@ impl ItemWriter {
         if *owner == OwnerState::Blocked {
             return Err(Error::AttemptBlocked(self.config.table.clone()));
         }
-        let runtime = Handle::try_current().map_err(Error::AttemptRuntime)?;
+        let runtime =
+            Handle::try_current().map_err(|source| Error::AttemptRuntime(Box::new(source)))?;
         let config = Arc::clone(&self.config);
         let (reply, result) = oneshot::channel();
         thread::Builder::new()
@@ -74,7 +75,9 @@ impl ItemWriter {
                 let _ = reply.send(result);
             })
             .map_err(Error::AttemptSpawn)?;
-        result.await.map_err(Error::AttemptWorkerLost)?
+        result
+            .await
+            .map_err(|source| Error::AttemptWorkerLost(Box::new(source)))?
     }
 }
 
@@ -138,7 +141,22 @@ impl AttemptConfig {
         let binding = Binding::new(metadata.current_schema(), declared, table.identifier());
         check_cancelled()?;
         let binding = binding?;
-        let mut scratch = Scratch::new(&self.scratch_root, binding.storage_schema())?;
+        let mut scratch = match Scratch::new(&self.scratch_root, binding.storage_schema()) {
+            Ok(scratch) => scratch,
+            Err(error) => {
+                // Report a failed teardown even when cancellation makes the
+                // initialization error unobservable by the caller.
+                if let Error::ScratchSetupCleanup { cleanup, .. } = &error {
+                    let attempt_dir = match cleanup.as_ref() {
+                        Error::ScratchIo { path, .. } => Some(path.as_path()),
+                        _ => None,
+                    };
+                    self.warn_scratch_cleanup("scratch_setup_cleanup", attempt_dir, cleanup);
+                }
+                check_cancelled()?;
+                return Err(error);
+            }
+        };
 
         let result = (|| {
             loop {
@@ -164,18 +182,26 @@ impl AttemptConfig {
         #[cfg(test)]
         self.events.closing();
         let path = scratch.path().to_owned();
-        if let Err(source) = scratch.close() {
-            tracing::warn!(
-                table = %self.table,
-                attempt = ?path.file_name(),
-                phase = "scratch_cleanup",
-                path = %path.display(),
-                error = %source,
-                "could not clean up Item attempt scratch"
-            );
+        if let Err(error) = scratch.close() {
+            self.warn_scratch_cleanup("scratch_cleanup", Some(&path), &error);
         }
         check_cancelled()?;
         result
+    }
+
+    fn warn_scratch_cleanup(&self, phase: &'static str, attempt_dir: Option<&Path>, error: &Error) {
+        let path = match error {
+            Error::ScratchIo { path, .. } | Error::ScratchIndex { path, .. } => path,
+            _ => attempt_dir.unwrap_or(&self.scratch_root),
+        };
+        tracing::warn!(
+            table = %self.table,
+            attempt = ?attempt_dir.and_then(Path::file_name),
+            phase,
+            path = %path.display(),
+            source = %error,
+            "could not clean up Item attempt scratch"
+        );
     }
 }
 
