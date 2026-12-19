@@ -1374,8 +1374,13 @@ dependencies = [
 name = "icestac"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
  "arrow-schema",
+ "arrow-select",
  "iceberg",
+ "parquet",
  "parquet-geospatial",
  "thiserror 2.0.21",
  "tokio",

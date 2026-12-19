@@ -30,14 +30,8 @@ pub fn item_schema(input: &ArrowSchema) -> Result<Schema> {
     let mut fields = input.fields().to_vec();
     for field in &mut fields {
         let name = field.name().as_str();
-        if is_metadata_column_name(name) || name.starts_with("_icestac_") {
-            return Err(Error::ReservedField(name.into()));
-        }
-        let nullable = match name {
-            "type" | "id" | "collection" | "links" | "assets" => false,
-            "geometry" | "datetime" => true,
-            _ => field.is_nullable(),
-        };
+        validate_item_name(name)?;
+        let nullable = item_field_nullable(name).unwrap_or(field.is_nullable());
         if nullable != field.is_nullable() {
             Arc::make_mut(field).set_nullable(nullable);
         }
@@ -60,7 +54,29 @@ pub fn item_schema(input: &ArrowSchema) -> Result<Schema> {
     validate_arrow_names(input)?;
     // Iceberg resolves dictionary strings, WKB metadata and nested field IDs.
     let schema = arrow_schema_to_schema_auto_assign_ids(&ArrowSchema::new(fields))?;
-    let item = schema.as_struct();
+    let id = validate_item_shape(schema.as_struct())?;
+    Ok(schema
+        .into_builder()
+        .with_identifier_field_ids([id])
+        .build()?)
+}
+
+pub(crate) fn item_field_nullable(name: &str) -> Option<bool> {
+    match name {
+        "type" | "id" | "collection" | "links" | "assets" => Some(false),
+        "geometry" | "datetime" => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_item_name(name: &str) -> Result<()> {
+    if is_metadata_column_name(name) || name.starts_with("_icestac_") {
+        return Err(Error::ReservedField(name.into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_item_shape(item: &StructType) -> Result<i32> {
     let is_string = |ty: &Type| matches!(ty, Type::Primitive(PrimitiveType::String));
     let id = require(item, "id", "string", is_string)?.id;
     require(item, "type", "string", is_string)?;
@@ -87,15 +103,12 @@ pub fn item_schema(input: &ArrowSchema) -> Result<Schema> {
             actual: links.field_type.to_string(),
         });
     }
-    Ok(schema
-        .into_builder()
-        .with_identifier_field_ids([id])
-        .build()?)
+    Ok(id)
 }
 
 // Iceberg checks names in the converted schema. Check Arrow sibling names
 // first because conversion can replace names (e.g. map entries become key/value).
-fn validate_arrow_names(input: &ArrowSchema) -> Result<()> {
+pub(crate) fn validate_arrow_names(input: &ArrowSchema) -> Result<()> {
     let structs = input.flattened_fields().into_iter().filter_map(|field| {
         match logical_type(field.data_type()) {
             DataType::Struct(children) => Some((Some(field.name()), children)),
@@ -118,7 +131,7 @@ fn validate_arrow_names(input: &ArrowSchema) -> Result<()> {
     Ok(())
 }
 
-fn logical_type(mut ty: &DataType) -> &DataType {
+pub(crate) fn logical_type(mut ty: &DataType) -> &DataType {
     while let DataType::Dictionary(_, values) = ty {
         ty = values;
     }
