@@ -1427,6 +1427,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-trait",
+ "futures",
  "iceberg",
  "parquet",
  "parquet-geospatial",
@@ -1435,6 +1436,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

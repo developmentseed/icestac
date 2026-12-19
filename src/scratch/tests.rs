@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::{Int32Array, RecordBatch, StringArray};
 use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use rusqlite::Error as SqliteError;
 use tempfile::tempdir;
@@ -274,6 +275,170 @@ fn ipc_finish_io_failure_leaves_only_cleanup() {
     assert!(matches!(scratch.finish(), Err(Error::ScratchNotSpooling)));
     scratch.close().unwrap();
     assert_removed(&dir);
+}
+
+#[test]
+fn removal_coverage_checks_descriptors_ranges_and_consumed_matches() {
+    let root = tempdir().unwrap();
+    let storage = storage();
+    let mut scratch = Scratch::new(root.path(), storage.clone()).unwrap();
+    let path = "file:///base.parquet";
+    let check = || Ok(());
+    scratch.push(&batch(&storage, &["a"])).unwrap();
+    scratch.finish().unwrap();
+    assert_eq!(
+        scratch
+            .record_matches([(Some("a"), Some(path), Some(7))].into_iter(), &check)
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        scratch.verify_removals(&check),
+        Err(Error::RewriteCoverage {
+            reason: "incomplete affected file scan or missing descriptor",
+            ..
+        })
+    ));
+    assert!(scratch.register_removal(path, 5).unwrap());
+    assert!(matches!(
+        scratch.register_removal(path, 5),
+        Err(Error::RewriteCoverage {
+            reason: "duplicate live file descriptor",
+            ..
+        })
+    ));
+    scratch.record_scan_range(path, 5, 2..5).unwrap();
+    assert!(matches!(
+        scratch.record_scan_range(path, 5, 0..3),
+        Err(Error::RewriteCoverage {
+            reason: "overlapping affected file scan tasks",
+            ..
+        })
+    ));
+    assert!(matches!(
+        scratch.verify_removals(&check),
+        Err(Error::RewriteCoverage {
+            reason: "incomplete affected file scan or missing descriptor",
+            ..
+        })
+    ));
+    scratch.record_scan_range(path, 5, 0..2).unwrap();
+    assert!(matches!(
+        scratch.verify_removals(&check),
+        Err(Error::RewriteCoverage {
+            reason: "expected match was not removed",
+            ..
+        })
+    ));
+    assert_eq!(
+        scratch
+            .consume_matches(path, [(Some("a"), Some(7))].into_iter(), &check)
+            .unwrap(),
+        vec![false]
+    );
+    scratch.verify_removals(&check).unwrap();
+    scratch.close().unwrap();
+}
+
+#[test]
+fn match_consumption_checks_path_lineage_and_rollback() {
+    let root = tempdir().unwrap();
+    let storage = storage();
+    let mut scratch = Scratch::new(root.path(), storage.clone()).unwrap();
+    let path = "file:///base.parquet";
+    let check = || Ok(());
+    scratch.push(&batch(&storage, &["a", "b"])).unwrap();
+    scratch.finish().unwrap();
+    assert_eq!(
+        scratch
+            .record_matches(
+                [
+                    (Some("a"), Some(path), Some(7)),
+                    (Some("b"), Some(path), Some(8))
+                ]
+                .into_iter(),
+                &check
+            )
+            .unwrap(),
+        2
+    );
+    assert!(matches!(
+        scratch.consume_matches(
+            "file:///wrong.parquet",
+            [(Some("a"), Some(7))].into_iter(),
+            &check
+        ),
+        Err(Error::RewriteCoverage {
+            reason: "live match disagrees on file path or row ID",
+            ..
+        })
+    ));
+    assert!(matches!(
+        scratch.consume_matches(
+            path,
+            [(Some("a"), Some(7)), (Some("b"), Some(9))].into_iter(),
+            &check
+        ),
+        Err(Error::RewriteCoverage {
+            reason: "live match disagrees on file path or row ID",
+            ..
+        })
+    ));
+    assert_eq!(
+        scratch
+            .consume_matches(
+                path,
+                [
+                    (Some("a"), Some(7)),
+                    (Some("unsubmitted"), Some(9)),
+                    (Some("b"), Some(8))
+                ]
+                .into_iter(),
+                &check
+            )
+            .unwrap(),
+        vec![false, true, false]
+    );
+    assert!(matches!(
+        scratch.consume_matches(path, [(Some("a"), Some(7))].into_iter(), &check),
+        Err(Error::RewriteCoverage {
+            reason: "live match consumed more than once",
+            ..
+        })
+    ));
+    scratch.close().unwrap();
+}
+
+#[test]
+fn replay_does_not_accept_a_short_but_well_formed_ipc_stream() {
+    let root = tempdir().unwrap();
+    let storage = storage();
+    let mut scratch = Scratch::new(root.path(), storage.clone()).unwrap();
+    let first = batch(&storage, &["a"]);
+    scratch.push(&first).unwrap();
+    scratch.push(&batch(&storage, &["b"])).unwrap();
+    scratch.finish().unwrap();
+    let mut truncated = StreamWriter::try_new(
+        File::create(scratch.path().join(IPC_NAME)).unwrap(),
+        &storage,
+    )
+    .unwrap();
+    truncated.write(&first).unwrap();
+    truncated.finish().unwrap();
+    drop(truncated);
+    let check = || Ok(());
+    let mut replay = scratch.replay(&check).unwrap();
+    assert_eq!(replay.next_batch(&check).unwrap().unwrap().0, first);
+    assert!(matches!(
+        replay.next_batch(&check),
+        Err(Error::RewriteCoverage {
+            reason: "IPC replay row count differs from index",
+            ..
+        })
+    ));
+    drop(replay);
+    assert!(scratch.replay(&check).is_err());
+    scratch.close().unwrap();
 }
 
 #[test]

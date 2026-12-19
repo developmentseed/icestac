@@ -207,5 +207,7 @@ impl AttemptConfig {
     }
 }
 
+mod rewrite;
+
 #[cfg(test)]
 mod tests;

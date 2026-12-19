@@ -23,7 +23,10 @@ pub(crate) struct Scratch {
     storage: SchemaRef,
     id: usize,
     submitted: i64,
+    ready_to_replay: bool,
 }
+
+mod rewrite;
 
 impl Scratch {
     /// Create the spool and index under an existing private local root.
@@ -79,9 +82,20 @@ impl Scratch {
                    id TEXT COLLATE BINARY PRIMARY KEY,
                    input_row INTEGER NOT NULL,
                    row_id INTEGER,
-                   matched_path TEXT
+                   matched_path TEXT,
+                   consumed INTEGER NOT NULL DEFAULT 0
                  ) WITHOUT ROWID;
-                 CREATE TABLE affected (path TEXT COLLATE BINARY PRIMARY KEY) WITHOUT ROWID;",
+                 CREATE TABLE affected (
+                   path TEXT COLLATE BINARY PRIMARY KEY,
+                   expected INTEGER,
+                   scanned INTEGER NOT NULL DEFAULT 0
+                 ) WITHOUT ROWID;
+                 CREATE TABLE scan_ranges (
+                   path TEXT COLLATE BINARY NOT NULL,
+                   start_row INTEGER NOT NULL,
+                   end_row INTEGER NOT NULL,
+                   PRIMARY KEY (path, start_row)
+                 ) WITHOUT ROWID;",
             )
             .map_err(|source| index_error(dir.path(), "initialize scratch index", source))?;
             Ok((ipc, db))
@@ -106,6 +120,7 @@ impl Scratch {
             storage,
             id,
             submitted: 0,
+            ready_to_replay: false,
         })
     }
 
@@ -194,6 +209,7 @@ impl Scratch {
                 path: self.path().join(IPC_NAME),
                 source,
             })?;
+        self.ready_to_replay = true;
         u64::try_from(self.submitted).map_err(|_| Error::ScratchRowOverflow)
     }
 

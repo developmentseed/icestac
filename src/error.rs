@@ -4,6 +4,16 @@ use std::path::PathBuf;
 
 use arrow_schema::ArrowError;
 
+impl Error {
+    /// Describe unprovable rewrite coverage without exposing publisher values.
+    pub(crate) fn rewrite_coverage(path: Option<&str>, reason: &'static str) -> Self {
+        Self::RewriteCoverage {
+            path: path.map(str::to_owned),
+            reason,
+        }
+    }
+}
+
 /// Errors from an Iceberg Item operation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -111,7 +121,7 @@ pub enum Error {
         source: IoError,
     },
 
-    /// Arrow could not write the normalized scratch stream.
+    /// Arrow could not read or write the normalized scratch stream.
     #[error("cannot {operation} at {path:?}: {source}")]
     ScratchIpc {
         /// The failing operation.
@@ -143,6 +153,44 @@ pub enum Error {
         source: Box<Error>,
         /// The additional cleanup error.
         cleanup: Box<Error>,
+    },
+
+    /// Iceberg failed during metadata preflight or staged rewrite.
+    #[error("cannot {operation} for Item rewrite: {source}")]
+    RewriteIceberg {
+        /// Stage of the rewrite that failed.
+        operation: &'static str,
+        /// Native planning, storage or writer failure.
+        #[source]
+        source: Box<iceberg::Error>,
+    },
+
+    /// Arrow could not construct or filter a rewrite batch.
+    #[error("cannot {operation} for Item rewrite: {source}")]
+    RewriteArrow {
+        /// Failing batch operation.
+        operation: &'static str,
+        /// Underlying Arrow error.
+        #[source]
+        source: ArrowError,
+    },
+
+    /// A submitted ID matched more than one live row of the base snapshot.
+    #[error("Item at input row {input_row} matched multiple live rows (second file: {path})")]
+    DuplicateLiveMatch {
+        /// Zero-based offset in the submission.
+        input_row: i64,
+        /// File of the second match.
+        path: String,
+    },
+
+    /// Metadata, scan, index, and replay did not describe the same rewrite.
+    #[error("cannot verify Item rewrite coverage at {path:?}: {reason}")]
+    RewriteCoverage {
+        /// File when the inconsistency can be attributed to one.
+        path: Option<String>,
+        /// Invariant that failed.
+        reason: &'static str,
     },
 
     /// Iceberg rejected the schema or could not represent an Arrow type.
