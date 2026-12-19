@@ -8,6 +8,9 @@ wheels/
 .coverage
 coverage.xml
 
+# Rust build artifacts
+/target/
+
 # Virtual environments
 .venv
 

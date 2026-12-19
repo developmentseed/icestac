@@ -2,11 +2,21 @@
 
 icestac maps STAC concepts onto Apache Iceberg.
 
-The current implementation covers STAC Items with schema utilities for the flattened item layout defined by [STAC GeoParquet](https://radiantearth.github.io/stac-geoparquet-spec/), a small write API, and runnable PyIceberg examples.
+The Python package includes schema utilities for the flattened Item layout defined by [STAC GeoParquet](https://radiantearth.github.io/stac-geoparquet-spec/), a small write API, and runnable PyIceberg examples. The separate Rust crate provides schema conversion.
 
 Each collection gets one Iceberg table named with its STAC collection ID. Clients can locate an item table from a collection ID without a metadata lookup. Each row represents one item, and an item's identity is scoped to its collection. Requesting an item by collection and ID should return one current record, not multiple versions.
 
 The `collections` table name is reserved for planned collection metadata. Collection metadata is not implemented yet.
+
+## Rust schema conversion
+
+`icestac::item_schema(&arrow_schema::Schema)` returns an Iceberg v3 schema without reading rows or accessing a catalog. Use a native Iceberg catalog to create a table. The crate does not validate row values or write Items. The rest of this README covers the Python API.
+
+- `type`, `id` and `collection` must be strings (dictionary encoding is fine), `assets` a struct, and `links` a list of structs with string `href` and `rel` fields. The conversion marks these five columns required and sets `id` as the Iceberg identifier, which does not enforce uniqueness.
+- `geometry` and `datetime` must be present but may contain nulls. Supply planar GeoArrow WKB with explicit `OGC:CRS84` metadata and a timezone-aware `datetime` in seconds, milliseconds or microseconds. The target uses native Iceberg geometry and UTC microsecond timestamps.
+- You can declare additional columns with types Iceberg supports. The conversion keeps their declared nullability, assigns fresh IDs including for nested fields, and rejects duplicate field names, top-level Iceberg metadata names, and top-level `_icestac_*` names.
+
+Run `cargo test --locked -j 2` with Rust 1.95 or newer. The crate uses Arrow 60.2 and pins an iceberg-rust fork for native v3 geometry conversion. See [tests/schema.rs](tests/schema.rs) for example Arrow fields and an empty-table round trip. The Python package builds separately with `uv`.
 
 ## Storage conventions
 

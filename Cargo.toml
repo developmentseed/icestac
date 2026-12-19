@@ -1,0 +1,16 @@
+[package]
+name = "icestac"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+arrow-schema = "60.2"
+# Pin the Arrow 60 mapping for native Iceberg v3 geometry.
+iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "d5b2d854f969cbf9a4cb75e589c5e49a99556915" }
+thiserror = "2"
+
+[dev-dependencies]
+parquet-geospatial = "60.2"
+tokio = { version = "1", features = ["macros", "rt"] }
