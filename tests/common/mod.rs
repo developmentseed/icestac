@@ -4,6 +4,7 @@
 //! catalog and scan, so a test file sees the same surface as a downstream crate.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -29,7 +30,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use icestac::{ItemWriter, item_schema};
 use parquet_geospatial::{WkbMetadata, WkbType};
-use tempfile::{TempDir, tempdir};
+use tempfile::{TempDir, tempdir, tempdir_in};
 
 /// The table name, which is also the Collection ID every Item must carry.
 pub const COLLECTION: &str = "items.v1";
@@ -45,8 +46,20 @@ pub struct Fixture {
 impl Fixture {
     /// Create a local catalog and an unpartitioned v3 table named [`COLLECTION`].
     pub async fn new() -> Self {
-        let warehouse = tempdir().unwrap();
-        let scratch = tempdir().unwrap();
+        Self::with_options(None, HashMap::new()).await
+    }
+
+    /// Like [`Fixture::new`], with the warehouse and scratch root created under
+    /// `root` (the system temporary directory if `None`) and `properties` set
+    /// on the new table.
+    #[allow(dead_code)]
+    pub async fn with_options(root: Option<&Path>, properties: HashMap<String, String>) -> Self {
+        let temp = || match root {
+            Some(root) => tempdir_in(root).unwrap(),
+            None => tempdir().unwrap(),
+        };
+        let warehouse = temp();
+        let scratch = temp();
         let catalog = MemoryCatalogBuilder::default()
             .with_storage_factory(Arc::new(LocalFsStorageFactory))
             .load(
@@ -67,6 +80,7 @@ impl Fixture {
             .name(COLLECTION.into())
             .schema(item_schema(items([], 0).schema_ref()).unwrap())
             .format_version(FormatVersion::V3)
+            .properties(properties)
             .build();
         catalog.create_table(&namespace, creation).await.unwrap();
         Self {
@@ -108,9 +122,22 @@ pub fn item_title(n: usize, revision: i32) -> String {
 /// (null for every seventh number). `title` and `revision` change with
 /// `revision`, so a replacement is visible in the published values.
 pub fn items(numbers: impl IntoIterator<Item = usize>, revision: i32) -> RecordBatch {
+    items_with(numbers, revision, item_id, item_title)
+}
+
+/// Like [`items`], with the ID and `title` of Item `n` chosen by the caller.
+///
+/// The ID also appears in the link and asset URLs. The schema is the same for
+/// every choice, so batches built with different shapes fit one table.
+pub fn items_with(
+    numbers: impl IntoIterator<Item = usize>,
+    revision: i32,
+    id: impl Fn(usize) -> String,
+    title: impl Fn(usize, i32) -> String,
+) -> RecordBatch {
     let numbers: Vec<usize> = numbers.into_iter().collect();
     let rows = numbers.len();
-    let ids: Vec<String> = numbers.iter().map(|n| item_id(*n)).collect();
+    let ids: Vec<String> = numbers.iter().map(|n| id(*n)).collect();
     let strings = |values: Vec<String>| Arc::new(StringArray::from(values)) as _;
 
     let geometry = BinaryArray::from_iter_values(numbers.iter().map(|n| {
@@ -200,7 +227,7 @@ pub fn items(numbers: impl IntoIterator<Item = usize>, revision: i32) -> RecordB
             Arc::new(datetime),
             Arc::new(links),
             Arc::new(assets),
-            strings(numbers.iter().map(|n| item_title(*n, revision)).collect()),
+            strings(numbers.iter().map(|n| title(*n, revision)).collect()),
             Arc::new(Int32Array::from(vec![revision; rows])),
         ],
     )
