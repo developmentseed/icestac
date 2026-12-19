@@ -1,10 +1,8 @@
 {
-  "release-type": "python",
+  "release-type": "rust",
   "packages": {
     ".": {
-      "release-type": "python",
-      "changelog-path": "CHANGELOG.md",
-      "extra-files": ["uv.lock"]
+      "changelog-path": "CHANGELOG.md"
     }
   }
 }

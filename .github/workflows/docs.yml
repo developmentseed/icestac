@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pages: write # required to configure and upload the Pages artifact
+      pages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,25 +26,20 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-        with:
-          version: "0.11.*"
-          enable-cache: false
-
-      - name: Set up Python
-        run: uv python install 3.14
-
-      - name: Install docs dependencies
-        run: uv sync --python 3.14 --group docs
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal
 
       - name: Build docs
-        run: uv run --python 3.14 --group docs mkdocs build --strict
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo +1.95.0 doc --locked --no-deps -j 2
+          printf '%s\n' '<!doctype html><meta http-equiv="refresh" content="0; url=icestac/">' '<a href="icestac/">icestac documentation</a>' > target/doc/index.html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: site
+          path: target/doc
 
   deploy:
     name: Deploy docs
@@ -54,8 +49,8 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     permissions:
-      pages: write # required to deploy the Pages artifact
-      id-token: write # required by the GitHub Pages deployment
+      pages: write
+      id-token: write
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
