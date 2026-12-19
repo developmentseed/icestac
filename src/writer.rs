@@ -17,6 +17,8 @@ use crate::binding::Binding;
 use crate::scratch::Scratch;
 use crate::{Error, Result};
 
+mod guard;
+
 struct ItemWriter {
     config: Arc<AttemptConfig>,
     owner: Arc<Mutex<OwnerState>>,

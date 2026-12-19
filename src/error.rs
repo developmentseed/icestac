@@ -201,4 +201,34 @@ pub enum Error {
     /// A prior attempt left this writer blocked pending reconciliation.
     #[error("Item writer for table `{0}` is blocked")]
     AttemptBlocked(iceberg::TableIdent),
+
+    /// The table changed after planning and no update was forwarded.
+    #[error("cannot commit Items to `{table}`: {source}")]
+    CommitConflict {
+        /// Target Iceberg table.
+        table: iceberg::TableIdent,
+        /// Details of the rejected refresh.
+        #[source]
+        source: Box<iceberg::Error>,
+    },
+
+    /// The native commit failed before forwarding an update.
+    #[error("commit of Items to `{table}` failed before publication: {source}")]
+    CommitFailed {
+        /// Target Iceberg table.
+        table: iceberg::TableIdent,
+        /// Native transaction or guarded refresh failure.
+        #[source]
+        source: Box<iceberg::Error>,
+    },
+
+    /// An update was forwarded but publication could not be verified.
+    #[error("unknown commit outcome for table `{table}`: {source}")]
+    CommitUnknown {
+        /// Target Iceberg table.
+        table: iceberg::TableIdent,
+        /// Catalog error or reason the acknowledgement could not be verified.
+        #[source]
+        source: std::sync::Arc<iceberg::Error>,
+    },
 }
