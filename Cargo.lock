@@ -1426,7 +1426,6 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
- "async-trait",
  "iceberg",
  "parquet",
  "parquet-geospatial",
