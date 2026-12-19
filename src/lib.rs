@@ -9,6 +9,7 @@ mod binding;
 mod error;
 mod schema;
 mod scratch;
+mod writer;
 
 pub use error::Error;
 pub use schema::item_schema;

@@ -148,4 +148,57 @@ pub enum Error {
     /// Iceberg rejected the schema or could not represent an Arrow type.
     #[error(transparent)]
     Iceberg(#[from] iceberg::Error),
+
+    /// The target table or its namespace does not exist.
+    #[error("table `{table}` was not found: {source}")]
+    TableNotFound {
+        /// Requested Iceberg table.
+        table: iceberg::TableIdent,
+        /// Catalog's rejection.
+        #[source]
+        source: Box<iceberg::Error>,
+    },
+
+    /// The catalog could not load the target table.
+    #[error("cannot load table `{table}`: {source}")]
+    TableLoad {
+        /// Requested Iceberg table.
+        table: iceberg::TableIdent,
+        /// Catalog's underlying error.
+        #[source]
+        source: Box<iceberg::Error>,
+    },
+
+    /// The target table does not have a supported writable layout.
+    #[error("unsupported layout for table `{table}`: {reason}")]
+    UnsupportedLayout {
+        /// Requested Iceberg table.
+        table: iceberg::TableIdent,
+        /// Unsupported metadata property.
+        reason: &'static str,
+    },
+
+    /// The input reader could not produce a record batch.
+    #[error("cannot read Item batch: {0}")]
+    Reader(#[source] ArrowError),
+
+    /// An attempt could not obtain the caller's Tokio runtime handle.
+    #[error("Item attempt requires an active Tokio runtime: {0}")]
+    AttemptRuntime(#[source] tokio::runtime::TryCurrentError),
+
+    /// The OS could not start the dedicated attempt thread.
+    #[error("cannot start Item attempt worker: {0}")]
+    AttemptSpawn(#[source] std::io::Error),
+
+    /// The caller stopped waiting before the attempt reached publication.
+    #[error("Item attempt cancelled")]
+    AttemptCancelled,
+
+    /// A worker exited without reporting its outcome.
+    #[error("Item attempt worker exited without an outcome: {0}")]
+    AttemptWorkerLost(#[source] tokio::sync::oneshot::error::RecvError),
+
+    /// A prior attempt left this writer blocked pending reconciliation.
+    #[error("Item writer for table `{0}` is blocked")]
+    AttemptBlocked(iceberg::TableIdent),
 }

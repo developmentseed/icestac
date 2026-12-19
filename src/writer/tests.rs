@@ -1,0 +1,487 @@
+use std::collections::HashMap;
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::task::{Context, Waker};
+use std::thread::ThreadId;
+use std::time::Duration;
+
+use arrow_array::{
+    ListArray, RecordBatch, StringArray, StructArray, new_empty_array, new_null_array,
+};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use iceberg::io::LocalFsStorageFactory;
+use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
+use iceberg::spec::{
+    NullOrder, PartitionSpec, Schema as IcebergSchema, SortDirection, SortField, SortOrder,
+    Transform,
+};
+use iceberg::table::Table;
+use iceberg::{CatalogBuilder, NamespaceIdent, TableCreation};
+use parquet_geospatial::{WkbMetadata, WkbType};
+use tempfile::{TempDir, tempdir};
+use tokio::time::timeout;
+
+use super::*;
+use crate::item_schema;
+
+const COLLECTION: &str = "test.v1";
+const WATCHDOG: Duration = Duration::from_secs(10);
+
+type Batch = std::result::Result<RecordBatch, ArrowError>;
+
+fn batch(ids: &[&str]) -> RecordBatch {
+    let rows = ids.len();
+    let datetime = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+    let link = Arc::new(Field::new_struct(
+        "item",
+        vec![
+            Field::new("href", DataType::Utf8, false),
+            Field::new("rel", DataType::Utf8, false),
+        ],
+        false,
+    ));
+    let links = ListArray::new(
+        Arc::clone(&link),
+        OffsetBuffer::from_lengths(vec![0; rows]),
+        new_empty_array(link.data_type()),
+        None,
+    );
+    let assets = StructArray::from(vec![(
+        Arc::new(Field::new("href", DataType::Utf8, false)),
+        Arc::new(StringArray::from(vec!["test.tif"; rows])) as _,
+    )]);
+    let schema = Schema::new(vec![
+        Field::new("type", DataType::Utf8, false),
+        Field::new("id", DataType::Utf8, false),
+        Field::new("collection", DataType::Utf8, false),
+        Field::new("geometry", DataType::Binary, true).with_extension_type(WkbType::new(Some(
+            WkbMetadata::new(Some("OGC:CRS84"), None),
+        ))),
+        Field::new("datetime", datetime.clone(), true),
+        Field::new_list("links", link, false),
+        Field::new_struct("assets", assets.fields().clone(), false),
+    ]);
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(StringArray::from(vec!["Feature"; rows])),
+            Arc::new(StringArray::from(ids.to_vec())),
+            Arc::new(StringArray::from(vec![COLLECTION; rows])),
+            new_null_array(&DataType::Binary, rows),
+            new_null_array(&datetime, rows),
+            Arc::new(links),
+            Arc::new(assets),
+        ],
+    )
+    .unwrap()
+}
+
+struct Reader<I> {
+    batches: I,
+    on_schema: Box<dyn Fn() + Send>,
+}
+
+impl<I: Iterator<Item = Batch>> Iterator for Reader<I> {
+    type Item = Batch;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.batches.next()
+    }
+}
+
+impl<I: Iterator<Item = Batch>> RecordBatchReader for Reader<I> {
+    fn schema(&self) -> SchemaRef {
+        (self.on_schema)();
+        batch(&[]).schema()
+    }
+}
+
+fn reader<I: Iterator<Item = Batch>>(batches: I) -> Reader<I> {
+    Reader {
+        batches,
+        on_schema: Box::new(|| {}),
+    }
+}
+
+fn untouched_reader() -> impl RecordBatchReader + Send {
+    Reader {
+        batches: std::iter::from_fn(|| panic!("reader pulled before admission")),
+        on_schema: Box::new(|| panic!("reader schema touched before admission")),
+    }
+}
+
+struct Fixture {
+    _warehouse: TempDir,
+    scratch: TempDir,
+    catalog: Arc<MemoryCatalog>,
+    ident: TableIdent,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let warehouse = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "attempt-test",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.into(),
+                    warehouse.path().to_str().unwrap().into(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("stac".into());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        Self {
+            _warehouse: warehouse,
+            scratch,
+            catalog: Arc::new(catalog),
+            ident: TableIdent::new(namespace, COLLECTION.into()),
+        }
+    }
+
+    fn creation(&self) -> TableCreation {
+        TableCreation::builder()
+            .name(self.ident.name().into())
+            .schema(item_schema(batch(&[]).schema_ref()).unwrap())
+            .format_version(FormatVersion::V3)
+            .build()
+    }
+
+    async fn create(&self, creation: TableCreation) -> Table {
+        self.catalog
+            .create_table(self.ident.namespace(), creation)
+            .await
+            .unwrap()
+    }
+
+    fn writer(&self) -> ItemWriter {
+        ItemWriter::new(
+            self.catalog.clone(),
+            self.ident.clone(),
+            self.scratch.path().into(),
+        )
+    }
+}
+
+// Channels establish ordering. Timeouts are watchdogs only, including when a
+// regression blocks the current-thread runtime inside the reader.
+struct Gate {
+    entered: oneshot::Sender<ThreadId>,
+    release: Receiver<()>,
+}
+
+impl Gate {
+    fn new() -> (Self, oneshot::Receiver<ThreadId>, Sender<()>) {
+        let (entered, reached) = oneshot::channel();
+        let (unblock, release) = mpsc::channel();
+        (Self { entered, release }, reached, unblock)
+    }
+
+    fn wait(self) {
+        self.entered.send(thread::current().id()).unwrap();
+        self.release
+            .recv_timeout(WATCHDOG)
+            .expect("test did not release gate");
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AttemptEvents {
+    loads: AtomicUsize,
+    before_close: StdMutex<Option<Gate>>,
+}
+
+impl AttemptEvents {
+    pub(super) fn loading(&self) {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn closing(&self) {
+        let gate = self.before_close.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ownership_with_current_thread_driver() {
+    ownership_and_cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_with_multi_thread_driver() {
+    ownership_and_cleanup().await;
+}
+
+async fn ownership_and_cleanup() {
+    let fixture = Fixture::new().await;
+    let table = fixture.create(fixture.creation()).await;
+    let writer = fixture.writer();
+    let metadata_path = Path::new(table.metadata_location().unwrap());
+    let metadata_bytes = fs::read(metadata_path).unwrap();
+    let sentinel = fixture.scratch.path().join("keep");
+    fs::write(&sentinel, "unrelated").unwrap();
+    let (pull_gate, pull_reached, release_pull) = Gate::new();
+    let (close_gate, close_reached, release_close) = Gate::new();
+    *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
+
+    let batches = std::iter::once(Ok(batch(&["started"])))
+        .chain(std::iter::once_with(move || {
+            pull_gate.wait();
+            Ok(batch(&["cancelled"]))
+        }))
+        .chain(std::iter::from_fn(|| {
+            panic!("pulled again after cancellation")
+        }));
+    let mut active = Box::pin(writer.attempt(reader(batches)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(active.as_mut().poll(&mut cx).is_pending());
+    let pulling_thread = timeout(WATCHDOG, pull_reached).await.unwrap().unwrap();
+    let unrelated = tokio::spawn(async {
+        tokio::task::yield_now().await;
+        thread::current().id()
+    });
+    assert_ne!(
+        timeout(WATCHDOG, unrelated).await.unwrap().unwrap(),
+        pulling_thread
+    );
+    let active_dir = fs::read_dir(fixture.scratch.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .expect("first batch already spooled");
+    assert!(fs::read_dir(&active_dir).unwrap().next().is_some());
+
+    let mut queued = Box::pin(writer.attempt(untouched_reader()));
+    assert!(queued.as_mut().poll(&mut cx).is_pending());
+    drop(queued);
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+
+    let mut next = reader([Ok(batch(&[])), Ok(batch(&["follows", "drains"]))].into_iter());
+    let prior_dir = active_dir.clone();
+    next.on_schema = Box::new(move || {
+        assert!(!prior_dir.exists(), "follower admitted before cleanup");
+        #[cfg(target_os = "linux")]
+        for fd in fs::read_dir("/proc/self/fd").unwrap() {
+            if let Ok(target) = fs::read_link(fd.unwrap().path()) {
+                assert!(
+                    !target.starts_with(&prior_dir),
+                    "scratch descriptor left open: {target:?}"
+                );
+            }
+        }
+    });
+    let mut follower = Box::pin(writer.attempt(next));
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    drop(active);
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    assert!(active_dir.exists());
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+
+    release_pull.send(()).unwrap();
+    timeout(WATCHDOG, close_reached).await.unwrap().unwrap();
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    assert!(active_dir.exists());
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+    release_close.send(()).unwrap();
+
+    assert_eq!(timeout(WATCHDOG, follower).await.unwrap().unwrap(), 2);
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 2);
+    assert_directory_entries(fixture.scratch.path(), &[sentinel]);
+    let reloaded = fixture.catalog.load_table(&fixture.ident).await.unwrap();
+    assert_eq!(reloaded.metadata_location(), table.metadata_location());
+    assert_eq!(reloaded.metadata(), table.metadata());
+    assert!(reloaded.metadata().current_snapshot().is_none());
+    assert_eq!(fs::read(metadata_path).unwrap(), metadata_bytes);
+    let metadata_dir = metadata_path.parent().unwrap();
+    assert_directory_entries(metadata_dir, &[metadata_path.into()]);
+    assert_directory_entries(metadata_dir.parent().unwrap(), &[metadata_dir.into()]);
+}
+
+fn assert_directory_entries(root: &Path, expected: &[PathBuf]) {
+    let mut paths: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, expected);
+}
+
+#[tokio::test]
+async fn late_reader_error_preserves_source_and_allows_a_follower() {
+    let fixture = Fixture::new().await;
+    fixture.create(fixture.creation()).await;
+    let writer = fixture.writer();
+    let late_error = ArrowError::ExternalError(Box::new(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "test producer disconnected",
+    )));
+    let input = [Ok(batch(&["valid"])), Err(late_error)]
+        .into_iter()
+        .chain(std::iter::from_fn(|| panic!("pulled again after error")));
+    let error = writer.attempt(reader(input)).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Reader(ArrowError::ExternalError(source))
+        if source.downcast_ref::<io::Error>().unwrap().kind() == io::ErrorKind::BrokenPipe)
+    );
+    assert_directory_entries(fixture.scratch.path(), &[]);
+    assert_eq!(
+        writer
+            .attempt(reader(std::iter::once(Ok(batch(&["valid"])))))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}
+
+#[tokio::test]
+async fn late_admission_error_cleans_the_spool_and_stops_pulling() {
+    let fixture = Fixture::new().await;
+    fixture.create(fixture.creation()).await;
+    let writer = fixture.writer();
+    let input = [Ok(batch(&["valid"])), Ok(batch(&[""]))]
+        .into_iter()
+        .chain(std::iter::from_fn(|| {
+            panic!("pulled again after invalid Item")
+        }));
+    let error = writer.attempt(reader(input)).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidValue { field, row: 0, .. } if field == "id"));
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}
+
+#[tokio::test]
+async fn duplicate_in_a_later_batch_rejects_the_entire_spool() {
+    let fixture = Fixture::new().await;
+    fixture.create(fixture.creation()).await;
+    let writer = fixture.writer();
+    let mut pulls = 0;
+    let input = std::iter::from_fn(move || {
+        pulls += 1;
+        match pulls {
+            1 => Some(Ok(batch(&["first", "duplicate"]))),
+            2 => Some(Ok(batch(&["duplicate"]))),
+            _ => panic!("pulled again after a duplicate"),
+        }
+    });
+    let error = writer.attempt(reader(input)).await.unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}
+
+#[tokio::test]
+async fn missing_table_rejects_before_reader_access() {
+    let fixture = Fixture::new().await;
+    let error = fixture
+        .writer()
+        .attempt(untouched_reader())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TableNotFound { table, source }
+        if table == fixture.ident && source.kind() == ErrorKind::TableNotFound));
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}
+
+#[tokio::test]
+async fn rejects_unsupported_metadata_before_reader_access() {
+    let fixture = Fixture::new().await;
+    for (version, partitioned, sorted, expected) in [
+        (FormatVersion::V2, false, false, "table is not Iceberg v3"),
+        (
+            FormatVersion::V3,
+            true,
+            false,
+            "default partition spec is not unpartitioned",
+        ),
+        (
+            FormatVersion::V3,
+            false,
+            true,
+            "default sort order is not unsorted",
+        ),
+    ] {
+        let mut creation = fixture.creation();
+        creation.format_version = version;
+        if version == FormatVersion::V2 {
+            // A simple schema keeps the case about version, not v3 geometry serialization.
+            creation.schema = IcebergSchema::builder().build().unwrap();
+        }
+        if partitioned {
+            creation.partition_spec = Some(
+                PartitionSpec::builder(creation.schema.clone())
+                    .add_partition_field("id", "partition_id", Transform::Identity)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into(),
+            );
+        }
+        if sorted {
+            let id = creation.schema.field_by_name("id").unwrap().id;
+            creation.sort_order = Some(
+                SortOrder::builder()
+                    .with_sort_field(SortField {
+                        source_id: id,
+                        transform: Transform::Identity,
+                        direction: SortDirection::Ascending,
+                        null_order: NullOrder::First,
+                    })
+                    .build_unbound()
+                    .unwrap(),
+            );
+        }
+        fixture.create(creation).await;
+        let error = fixture
+            .writer()
+            .attempt(untouched_reader())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::UnsupportedLayout { reason, .. } if reason == expected));
+        assert_directory_entries(fixture.scratch.path(), &[]);
+        fixture.catalog.drop_table(&fixture.ident).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unwinding_blocks_followers_without_catalog_or_reader_access() {
+    let fixture = Fixture::new().await;
+    fixture.create(fixture.creation()).await;
+    let writer = fixture.writer();
+    let input = std::iter::from_fn(|| panic!("test reader panic"));
+    let error = writer.attempt(reader(input)).await.unwrap_err();
+    assert!(matches!(error, Error::AttemptWorkerLost(_)));
+    let error = writer.attempt(untouched_reader()).await.unwrap_err();
+    assert!(matches!(error, Error::AttemptBlocked(table) if table == fixture.ident));
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn no_runtime_fails_before_starting_work() {
+    let fixture = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(Fixture::new());
+    let writer = fixture.writer();
+    let mut future = Box::pin(writer.attempt(untouched_reader()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        future.as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Err(Error::AttemptRuntime(_)))
+    ));
+    assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 0);
+    assert_directory_entries(fixture.scratch.path(), &[]);
+}

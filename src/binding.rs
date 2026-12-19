@@ -91,6 +91,11 @@ impl Binding {
         })
     }
 
+    /// Return the committed Arrow layout, including Iceberg field metadata.
+    pub(crate) fn storage_schema(&self) -> SchemaRef {
+        Arc::clone(&self.storage)
+    }
+
     pub(crate) fn normalize(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         if batch.schema_ref() != &self.declared {
             return Err(mismatch(
