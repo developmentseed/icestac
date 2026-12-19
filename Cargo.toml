@@ -9,13 +9,19 @@ publish = false
 arrow-array = "60.2"
 arrow-buffer = "60.2"
 arrow-cast = "60.2"
+arrow-ipc = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
 # Pin the Arrow 60 mapping for native Iceberg v3 geometry.
 iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "d5b2d854f969cbf9a4cb75e589c5e49a99556915" }
+rusqlite = { version = "0.39", features = ["bundled"] }
+tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
 
 [dev-dependencies]
+async-trait = "0.1"
 parquet = { version = "60.2", default-features = false, features = ["arrow"] }
 parquet-geospatial = "60.2"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

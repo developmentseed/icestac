@@ -1,0 +1,235 @@
+//! Attempt-local, disk-backed storage for normalized input.
+
+use std::fs::File;
+use std::path::Path;
+
+use arrow_array::{RecordBatch, cast::AsArray};
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, SchemaRef};
+use rusqlite::{Connection, params};
+use tempfile::{Builder, TempDir};
+
+use crate::{Error, Result};
+
+const IPC_NAME: &str = "rows.arrow";
+const INDEX_NAME: &str = "ids.sqlite";
+
+/// A fresh spool and index owned by one attempt. Call `close` even after a failure.
+pub(crate) struct Scratch {
+    // Drop still releases handles before the directory if the attempt unwinds.
+    ipc: Option<StreamWriter<File>>,
+    db: Connection,
+    dir: TempDir,
+    storage: SchemaRef,
+    id: usize,
+    submitted: i64,
+}
+
+impl Scratch {
+    /// Create the spool and index under an existing private local root.
+    pub(crate) fn new(root: &Path, storage: SchemaRef) -> Result<Self> {
+        let id = storage
+            .index_of("id")
+            .map_err(|_| Error::MissingField("id".into()))?;
+        let id_type = storage.field(id).data_type();
+        if id_type != &DataType::Utf8 {
+            return Err(Error::SchemaMismatch {
+                field: "id".into(),
+                expected: DataType::Utf8.to_string(),
+                actual: id_type.to_string(),
+            });
+        }
+
+        let builder = Builder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut builder = builder;
+            builder.permissions(Permissions::from_mode(0o700));
+            builder
+        };
+        let dir = builder
+            .tempdir_in(root)
+            .map_err(|source| Error::ScratchIo {
+                operation: "create scratch directory",
+                path: root.to_path_buf(),
+                source,
+            })?;
+        let setup = || {
+            let ipc_path = dir.path().join(IPC_NAME);
+            let file = File::create(&ipc_path).map_err(|source| Error::ScratchIo {
+                operation: "create IPC stream",
+                path: ipc_path.clone(),
+                source,
+            })?;
+            let ipc =
+                StreamWriter::try_new(file, &storage).map_err(|source| Error::ScratchIpc {
+                    operation: "initialize IPC stream",
+                    path: ipc_path,
+                    source,
+                })?;
+            let db = Connection::open(dir.path().join(INDEX_NAME))
+                .map_err(|source| index_error(dir.path(), "open scratch index", source))?;
+            db.execute_batch(
+                "PRAGMA cache_size=-4096;
+                 PRAGMA mmap_size=0;
+                 CREATE TABLE ids (
+                   id TEXT COLLATE BINARY PRIMARY KEY,
+                   input_row INTEGER NOT NULL,
+                   row_id INTEGER,
+                   matched_path TEXT
+                 ) WITHOUT ROWID;
+                 CREATE TABLE affected (path TEXT COLLATE BINARY PRIMARY KEY) WITHOUT ROWID;",
+            )
+            .map_err(|source| index_error(dir.path(), "initialize scratch index", source))?;
+            Ok((ipc, db))
+        };
+        let (ipc, db) = match setup() {
+            Ok(resources) => resources,
+            Err(source) => {
+                // Setup's local handles are gone before we remove any files.
+                return Err(match close_dir(dir) {
+                    Ok(()) => source,
+                    Err(cleanup) => Error::ScratchSetupCleanup {
+                        source: Box::new(source),
+                        cleanup: Box::new(cleanup),
+                    },
+                });
+            }
+        };
+        Ok(Self {
+            ipc: Some(ipc),
+            db,
+            dir,
+            storage,
+            id,
+            submitted: 0,
+        })
+    }
+
+    /// Add one normalized batch. On error, the spool can only be closed.
+    pub(crate) fn push(&mut self, batch: &RecordBatch) -> Result<()> {
+        // Restore the writer only on success. An error can leave one side of
+        // the spool ahead of the other, and that spool cannot be finalized.
+        let mut ipc = self.ipc.take().ok_or(Error::ScratchNotSpooling)?;
+        if batch.schema_ref() != &self.storage {
+            return Err(Error::SchemaMismatch {
+                field: "<batch>".into(),
+                expected: format!("storage schema {:?}", self.storage),
+                actual: format!("emitted schema {:?}", batch.schema_ref()),
+            });
+        }
+        if batch.num_rows() == 0 {
+            self.ipc = Some(ipc);
+            return Ok(());
+        }
+        let submitted = i64::try_from(batch.num_rows())
+            .ok()
+            .and_then(|len| self.submitted.checked_add(len))
+            .ok_or(Error::ScratchRowOverflow)?;
+        let dir = self.dir.path();
+        let tx = self
+            .db
+            .transaction()
+            .map_err(|source| index_error(dir, "begin scratch batch", source))?;
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO ids (id, input_row) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
+            )
+            .map_err(|source| index_error(dir, "prepare scratch index insert", source))?;
+        let ids = batch.column(self.id).as_string::<i32>();
+        for (batch_row, (row, id)) in (self.submitted..submitted).zip(ids.iter()).enumerate() {
+            let id = id
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| Error::InvalidValue {
+                    field: "id".into(),
+                    row: batch_row,
+                    reason: "null or empty normalized Item ID",
+                })?;
+            if insert
+                .execute(params![id, row])
+                .map_err(|source| index_error(dir, "index input ID", source))?
+                == 0
+            {
+                let first_row = tx
+                    .query_row("SELECT input_row FROM ids WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|source| index_error(dir, "look up duplicate input offset", source))?;
+                return Err(Error::DuplicateId { row, first_row });
+            }
+        }
+        drop(insert);
+        ipc.write(batch).map_err(|source| Error::ScratchIpc {
+            operation: "write IPC batch",
+            path: dir.join(IPC_NAME),
+            source,
+        })?;
+        tx.commit()
+            .map_err(|source| index_error(dir, "commit scratch batch", source))?;
+        self.submitted = submitted;
+        self.ipc = Some(ipc);
+        Ok(())
+    }
+
+    /// Complete the stream for replay and return the submitted row count.
+    pub(crate) fn finish(&mut self) -> Result<u64> {
+        let mut ipc = self.ipc.take().ok_or(Error::ScratchNotSpooling)?;
+        if self.submitted == 0 {
+            return Err(Error::EmptySubmission);
+        }
+        ipc.finish().map_err(|source| Error::ScratchIpc {
+            operation: "finish IPC stream",
+            path: self.path().join(IPC_NAME),
+            source,
+        })?;
+        // This isn't a recovery log. Sync once to catch delayed allocation
+        // errors before the attempt can advance to matching or publication.
+        ipc.get_ref()
+            .sync_data()
+            .map_err(|source| Error::ScratchIo {
+                operation: "sync IPC stream",
+                path: self.path().join(IPC_NAME),
+                source,
+            })?;
+        u64::try_from(self.submitted).map_err(|_| Error::ScratchRowOverflow)
+    }
+
+    /// The directory owned by this attempt, not the caller's scratch root.
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Release the handles and remove the owned directory, even if unfinished.
+    pub(crate) fn close(self) -> Result<()> {
+        let Self { ipc, db, dir, .. } = self;
+        drop(ipc);
+        if let Err((_db, source)) = db.close() {
+            // Do not unlink index files if closing the connection failed.
+            return Err(index_error(&dir.keep(), "close scratch index", source));
+        }
+        close_dir(dir)
+    }
+}
+
+fn index_error(dir: &Path, operation: &'static str, source: rusqlite::Error) -> Error {
+    Error::ScratchIndex {
+        operation,
+        path: dir.join(INDEX_NAME),
+        source: Box::new(source),
+    }
+}
+
+fn close_dir(dir: TempDir) -> Result<()> {
+    let path = dir.path().to_path_buf();
+    dir.close().map_err(|source| Error::ScratchIo {
+        operation: "remove scratch directory",
+        path,
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests;

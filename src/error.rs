@@ -1,3 +1,7 @@
+use std::error::Error as StdError;
+use std::io::Error as IoError;
+use std::path::PathBuf;
+
 use arrow_schema::ArrowError;
 
 /// Errors from an Iceberg Item operation.
@@ -72,6 +76,73 @@ pub enum Error {
         /// Arrow's underlying error.
         #[source]
         source: ArrowError,
+    },
+
+    /// The submission contained no rows.
+    #[error("empty Item submission")]
+    EmptySubmission,
+
+    /// An exact Item ID occurred more than once in the submission.
+    #[error("duplicate Item ID at input row {row}; first seen at input row {first_row}")]
+    DuplicateId {
+        /// Zero-based row of the duplicate across all input batches.
+        row: i64,
+        /// Zero-based row of its first occurrence across all input batches.
+        first_row: i64,
+    },
+
+    /// The submission exceeded the signed row offset range of the scratch index.
+    #[error("Item submission exceeds the scratch index row offset range")]
+    ScratchRowOverflow,
+
+    /// A failed or finished spool cannot accept or finalize more input.
+    #[error("scratch spool is no longer open for input")]
+    ScratchNotSpooling,
+
+    /// Access to the scratch directory or one of its files failed.
+    #[error("cannot {operation} at {path:?}: {source}")]
+    ScratchIo {
+        /// The failing operation.
+        operation: &'static str,
+        /// The directory or file involved.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: IoError,
+    },
+
+    /// Arrow could not write the normalized scratch stream.
+    #[error("cannot {operation} at {path:?}: {source}")]
+    ScratchIpc {
+        /// The failing operation.
+        operation: &'static str,
+        /// The IPC stream file.
+        path: PathBuf,
+        /// The underlying Arrow error.
+        #[source]
+        source: ArrowError,
+    },
+
+    /// The private scratch index reported a database error.
+    #[error("cannot {operation} at {path:?}: {source}")]
+    ScratchIndex {
+        /// The failing operation.
+        operation: &'static str,
+        /// The scratch index file.
+        path: PathBuf,
+        /// The underlying database error.
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    /// Scratch could not be initialized and cleanup also failed.
+    #[error("scratch setup failed: {source}; cleanup also failed: {cleanup}")]
+    ScratchSetupCleanup {
+        /// The original initialization error.
+        #[source]
+        source: Box<Error>,
+        /// The additional cleanup error.
+        cleanup: Box<Error>,
     },
 
     /// Iceberg rejected the schema or could not represent an Arrow type.

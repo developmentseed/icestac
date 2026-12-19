@@ -5,11 +5,10 @@
 
 #![deny(missing_docs)]
 
-// The production caller lands with the next writer slice.
-#[cfg(test)]
 mod binding;
 mod error;
 mod schema;
+mod scratch;
 
 pub use error::Error;
 pub use schema::item_schema;
