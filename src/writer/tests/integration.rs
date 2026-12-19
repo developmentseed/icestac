@@ -1,5 +1,6 @@
 //! Full attempt tests through a native transaction and a real local catalog.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use arrow_array::cast::AsArray;
@@ -18,8 +19,144 @@ use iceberg::spec::{
 };
 
 use super::*;
+use crate::writer::guard::tests::RecordingCatalog;
+use crate::writer::rewrite::faults;
 
 mod outcomes;
+mod rewrite_faults;
+
+type Tree = BTreeMap<PathBuf, Vec<u8>>;
+
+const SEED: [(&str, &str); 3] = [
+    ("a", "a-original.tif"),
+    ("b", "b-original.tif"),
+    ("c", "c-original.tif"),
+];
+
+/// Every file below `root` with its bytes.
+fn tree(root: &Path) -> Tree {
+    let mut files = Tree::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+/// A populated table where `a` and `b` share one file and `c` has another.
+struct Populated {
+    table: Table,
+    snapshot: i64,
+    rows: HashMap<String, Row>,
+    /// The warehouse table directory at rest, including an unrelated orphan.
+    baseline: Tree,
+    hooks: faults::Installed,
+}
+
+impl Populated {
+    async fn new(fixture: &Fixture, tiny_files: bool) -> Self {
+        let mut creation = fixture.creation();
+        if tiny_files {
+            creation
+                .properties
+                .insert("write.target-file-size-bytes".into(), "1".into());
+        }
+        fixture.create(creation).await;
+        let seeder = fixture.writer();
+        post(&seeder, &SEED[..2]).await;
+        let last = post(&seeder, &SEED[2..]).await;
+        drop(seeder);
+        let table = reload(fixture).await;
+        let rows = scan_snapshot(&table, last.snapshot_id).await;
+        assert_values(&table, &rows, &SEED);
+        assert_eq!(rows["a"].path, rows["b"].path);
+        assert_ne!(rows["a"].path, rows["c"].path);
+        let location = table.metadata().location().to_owned();
+        fs::write(
+            Path::new(&location).join("data/unrelated.orphan"),
+            b"not an attempt path",
+        )
+        .unwrap();
+        Self {
+            baseline: tree(Path::new(&location)),
+            hooks: faults::install(&location),
+            snapshot: last.snapshot_id,
+            table,
+            rows,
+        }
+    }
+
+    fn location(&self) -> &Path {
+        Path::new(self.table.metadata().location())
+    }
+
+    /// Files that appeared since the baseline: exactly the offered output paths.
+    fn staged(&self) -> Vec<PathBuf> {
+        let mut staged: Vec<_> = tree(self.location())
+            .into_keys()
+            .filter(|path| !self.baseline.contains_key(path))
+            .collect();
+        staged.sort();
+        staged
+    }
+
+    /// The warehouse equals the baseline plus exactly `extra`.
+    fn assert_warehouse(&self, extra: &[(&str, &[u8])]) {
+        let mut expected = self.baseline.clone();
+        for (path, bytes) in extra {
+            expected.insert(PathBuf::from(path), bytes.to_vec());
+        }
+        assert_eq!(tree(self.location()), expected);
+    }
+
+    /// No update was forwarded, and the catalog still serves the seed snapshot.
+    async fn assert_unpublished(&self, fixture: &Fixture, recorded: &RecordingCatalog) {
+        assert!(recorded.calls().1.is_empty());
+        let current = reload(fixture).await;
+        assert_eq!(current.metadata(), self.table.metadata());
+        assert_eq!(
+            current.metadata().current_snapshot_id(),
+            Some(self.snapshot)
+        );
+        assert_eq!(current.metadata().snapshots().len(), 2);
+    }
+
+    /// A follower replacing `a` commits on the seed snapshot and leaves history intact.
+    fn assert_follower(&self, current: &Table, result: &PostResult) {
+        assert_commit(current, result, Some(self.snapshot), (0, 1));
+        assert_eq!(current.metadata().snapshots().len(), 3);
+        for (path, bytes) in &self.baseline {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+    }
+
+    async fn assert_follower_values(&self, current: &Table, result: &PostResult) {
+        let rows = scan_snapshot(current, result.snapshot_id).await;
+        assert_values(current, &rows, &[("a", "follower-a.tif"), SEED[1], SEED[2]]);
+        assert_eq!(rows["a"].id, self.rows["a"].id);
+        assert_eq!(rows["c"].path, self.rows["c"].path);
+        let history = scan_snapshot(current, self.snapshot).await;
+        assert_values(current, &history, &SEED);
+    }
+}
+
+fn assert_closed_scratch(dir: &Path) {
+    assert!(!dir.exists(), "follower admitted before cleanup");
+    #[cfg(target_os = "linux")]
+    for fd in fs::read_dir("/proc/self/fd").unwrap() {
+        if let Ok(target) = fs::read_link(fd.unwrap().path()) {
+            assert!(!target.starts_with(dir), "descriptor left open: {target:?}");
+        }
+    }
+}
 
 async fn post(writer: &ItemWriter, items: &[(&str, &str)]) -> PostResult {
     timeout(
