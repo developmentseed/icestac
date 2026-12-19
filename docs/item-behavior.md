@@ -13,4 +13,4 @@ This checklist records behavior exercised by the retired Python public API tests
 
 ## Current Rust scope
 
-The Rust crate converts an Arrow schema to an Iceberg v3 schema. It does not inspect Item rows, enforce collection or ID values, write or replace Items, evolve tables, or manage concurrent commits. Its geometry representation and schema requirements differ from the retired Python implementation. See the [README](../README.md) and [schema tests](../tests/schema.rs).
+The Rust crate converts an Arrow schema to an Iceberg v3 schema and posts Items to existing supported tables, inserting new IDs and fully replacing matches. It validates collection and ID values and serializes posts through a shared table owner. It does not create or evolve tables, coordinate independent writers, or validate STAC temporal semantics. Its geometry representation and schema requirements differ from the retired Python implementation. See the [README](../README.md) for ownership and cancellation requirements and [schema tests](../tests/schema.rs).

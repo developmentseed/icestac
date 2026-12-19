@@ -262,7 +262,7 @@ async fn ownership_and_cleanup() {
         .chain(std::iter::from_fn(|| {
             panic!("pulled again after cancellation")
         }));
-    let mut active = Box::pin(writer.attempt(reader(batches)));
+    let mut active = Box::pin(writer.post(reader(batches)));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     let pulling_thread = timeout(WATCHDOG, pull_reached).await.unwrap().unwrap();
@@ -281,7 +281,7 @@ async fn ownership_and_cleanup() {
         .expect("first batch already spooled");
     assert!(fs::read_dir(&active_dir).unwrap().next().is_some());
 
-    let mut queued = Box::pin(writer.attempt(untouched_reader()));
+    let mut queued = Box::pin(writer.post(untouched_reader()));
     assert!(queued.as_mut().poll(&mut cx).is_pending());
     drop(queued);
     assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
@@ -300,7 +300,7 @@ async fn ownership_and_cleanup() {
             }
         }
     });
-    let mut follower = Box::pin(writer.attempt(next));
+    let mut follower = Box::pin(writer.post(next));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     drop(active);
     assert!(follower.as_mut().poll(&mut cx).is_pending());
@@ -353,14 +353,14 @@ async fn late_reader_error_preserves_source_and_allows_a_follower() {
     let input = [Ok(batch(&["valid"])), Err(late_error)]
         .into_iter()
         .chain(std::iter::from_fn(|| panic!("pulled again after error")));
-    let error = writer.attempt(reader(input)).await.unwrap_err();
+    let error = writer.post(reader(input)).await.unwrap_err();
     assert!(
         matches!(error, Error::Reader(ArrowError::ExternalError(source))
         if source.downcast_ref::<io::Error>().unwrap().kind() == io::ErrorKind::BrokenPipe)
     );
     assert_directory_entries(fixture.scratch.path(), &[]);
     let result = writer
-        .attempt(reader(std::iter::once(Ok(batch(&["valid"])))))
+        .post(reader(std::iter::once(Ok(batch(&["valid"])))))
         .await
         .unwrap();
     assert_eq!((result.inserted, result.replaced), (1, 0));
@@ -377,7 +377,7 @@ async fn late_admission_error_cleans_the_spool_and_stops_pulling() {
         .chain(std::iter::from_fn(|| {
             panic!("pulled again after invalid Item")
         }));
-    let error = writer.attempt(reader(input)).await.unwrap_err();
+    let error = writer.post(reader(input)).await.unwrap_err();
     assert!(matches!(error, Error::InvalidValue { field, row: 0, .. } if field == "id"));
     assert_directory_entries(fixture.scratch.path(), &[]);
 }
@@ -396,7 +396,7 @@ async fn duplicate_in_a_later_batch_rejects_the_entire_spool() {
             _ => panic!("pulled again after a duplicate"),
         }
     });
-    let error = writer.attempt(reader(input)).await.unwrap_err();
+    let error = writer.post(reader(input)).await.unwrap_err();
     assert!(matches!(
         error,
         Error::DuplicateId {
@@ -410,11 +410,7 @@ async fn duplicate_in_a_later_batch_rejects_the_entire_spool() {
 #[tokio::test]
 async fn missing_table_rejects_before_reader_access() {
     let fixture = Fixture::new().await;
-    let error = fixture
-        .writer()
-        .attempt(untouched_reader())
-        .await
-        .unwrap_err();
+    let error = fixture.writer().post(untouched_reader()).await.unwrap_err();
     assert!(matches!(error, Error::TableNotFound { table, source }
         if table == fixture.ident && source.kind() == ErrorKind::TableNotFound));
     assert_directory_entries(fixture.scratch.path(), &[]);
@@ -469,11 +465,7 @@ async fn rejects_unsupported_metadata_before_reader_access() {
             );
         }
         fixture.create(creation).await;
-        let error = fixture
-            .writer()
-            .attempt(untouched_reader())
-            .await
-            .unwrap_err();
+        let error = fixture.writer().post(untouched_reader()).await.unwrap_err();
         assert!(matches!(error, Error::UnsupportedLayout { reason, .. } if reason == expected));
         assert_directory_entries(fixture.scratch.path(), &[]);
         fixture.catalog.drop_table(&fixture.ident).await.unwrap();
@@ -486,9 +478,9 @@ async fn unwinding_blocks_followers_without_catalog_or_reader_access() {
     fixture.create(fixture.creation()).await;
     let writer = fixture.writer();
     let input = std::iter::from_fn(|| panic!("test reader panic"));
-    let error = writer.attempt(reader(input)).await.unwrap_err();
+    let error = writer.post(reader(input)).await.unwrap_err();
     assert!(matches!(error, Error::AttemptWorkerLost(_)));
-    let error = writer.attempt(untouched_reader()).await.unwrap_err();
+    let error = writer.post(untouched_reader()).await.unwrap_err();
     assert!(matches!(error, Error::AttemptBlocked(table) if table == fixture.ident));
     assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
     assert_directory_entries(fixture.scratch.path(), &[]);
@@ -504,7 +496,7 @@ fn no_runtime_fails_before_starting_work() {
         .unwrap()
         .block_on(Fixture::new());
     let writer = fixture.writer();
-    let mut future = Box::pin(writer.attempt(untouched_reader()));
+    let mut future = Box::pin(writer.post(untouched_reader()));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         future.as_mut().poll(&mut cx),

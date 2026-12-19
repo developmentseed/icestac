@@ -9,7 +9,7 @@ cargo fmt --check
 cargo test --locked -j 2
 ```
 
-The crate converts Arrow Item schemas to Iceberg schemas; it does not write Items. See [README.md](README.md) for the supported schema and [tests/schema.rs](tests/schema.rs) for examples.
+The crate converts Arrow Item schemas to Iceberg schemas and writes Items to existing supported tables. See [README.md](README.md) for the schema and writer requirements and [tests/schema.rs](tests/schema.rs) for schema examples.
 
 ## Commits
 

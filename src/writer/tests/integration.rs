@@ -21,10 +21,10 @@ use super::*;
 
 mod outcomes;
 
-async fn post(writer: &ItemWriter, items: &[(&str, &str)]) -> AttemptResult {
+async fn post(writer: &ItemWriter, items: &[(&str, &str)]) -> PostResult {
     timeout(
         WATCHDOG,
-        writer.attempt(reader(std::iter::once(Ok(payload(items))))),
+        writer.post(reader(std::iter::once(Ok(payload(items))))),
     )
     .await
     .unwrap()
@@ -155,7 +155,7 @@ fn assert_values(table: &Table, rows: &HashMap<String, Row>, items: &[(&str, &st
 
 fn assert_commit(
     table: &Table,
-    result: &AttemptResult,
+    result: &PostResult,
     parent: Option<i64>,
     counts: (u64, u64),
 ) -> i64 {
@@ -269,7 +269,7 @@ async fn overwrite_can_remove_a_file_under_a_historical_unpartitioned_spec() {
     // Two files under the old default in one manifest. A partial rewrite of
     // that manifest has to retain the other file under the old spec.
     let before = writer
-        .attempt(reader(
+        .post(reader(
             [
                 Ok(payload(&[("a", "old.tif")])),
                 Ok(payload(&[("b", "kept.tif")])),
@@ -436,11 +436,7 @@ async fn active_partition_sort_and_delete_rejection_precede_any_reader_access() 
         let table = install_metadata(&fixture, &table, metadata).await;
         assert!(table.metadata().default_partition_spec().is_unpartitioned());
         assert!(table.metadata().default_sort_order().is_unsorted());
-        let error = fixture
-            .writer()
-            .attempt(untouched_reader())
-            .await
-            .unwrap_err();
+        let error = fixture.writer().post(untouched_reader()).await.unwrap_err();
         assert!(
             matches!(error, Error::UnsupportedLayout { reason: actual, .. } if actual == reason),
             "{error}"

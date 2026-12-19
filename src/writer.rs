@@ -1,8 +1,5 @@
 //! Owned Item attempts, from metadata admission through guarded native publication.
 
-// Temporary until the complete writer gains its public entry point in 6e.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,14 +18,37 @@ use crate::{Error, Result};
 mod guard;
 mod rewrite;
 
+/// Counts and snapshot ID for a successfully committed post.
 #[derive(Debug, PartialEq, Eq)]
-struct AttemptResult {
-    inserted: u64,
-    replaced: u64,
-    snapshot_id: i64,
+pub struct PostResult {
+    /// Number of newly inserted Items.
+    pub inserted: u64,
+    /// Number of existing Items replaced by ID.
+    pub replaced: u64,
+    /// ID of the committed snapshot.
+    pub snapshot_id: i64,
 }
 
-struct ItemWriter {
+/// The exclusive in-process owner of writes to one physical Item table.
+///
+/// Construct one owner per physical table and share it between callers, for
+/// example with `Arc<ItemWriter>`. Exclude independent owners (including table
+/// aliases), external writes and maintenance for the lifetime of the owner.
+/// This process-local guard is not a distributed lock.
+///
+/// The table must already exist and be a supported unpartitioned, unsorted
+/// Iceberg v3 Item table without live delete files. The caller supplies a
+/// private local scratch root, preferably on a quota-controlled volume.
+/// Scratch is temporary, not a recovery log. Table creation and schema
+/// evolution are not provided.
+///
+/// Keep the Tokio runtime running and driving I/O until every admitted attempt
+/// drains, even after its caller cancels or drops the last public handle. A
+/// current-thread runtime must itself be polled; its handle alone is not a
+/// driver. Cancellation does not imply rollback. If a commit outcome is
+/// unknown, the owner blocks further posts: there is no automatic retry or
+/// owner reset. Reconcile externally before replacing an uncertain owner.
+pub struct ItemWriter {
     config: Arc<AttemptConfig>,
     owner: Arc<Mutex<OwnerState>>,
 }
@@ -48,7 +68,12 @@ enum OwnerState {
 }
 
 impl ItemWriter {
-    fn new(catalog: Arc<dyn Catalog>, table: TableIdent, scratch_root: PathBuf) -> Self {
+    /// Bind an existing table identifier and private local scratch root.
+    ///
+    /// This does not access the catalog or create the table or scratch root.
+    /// The caller must uphold the ownership and runtime requirements described
+    /// on [`ItemWriter`].
+    pub fn new(catalog: Arc<dyn Catalog>, table: TableIdent, scratch_root: PathBuf) -> Self {
         Self {
             config: Arc::new(AttemptConfig {
                 catalog,
@@ -61,12 +86,30 @@ impl ItemWriter {
         }
     }
 
-    // The caller must keep driving its runtime until the worker drains, even
-    // after dropping this future. On current-thread Tokio, a Handle is not a driver.
-    async fn attempt(
-        &self,
-        input: impl RecordBatchReader + Send + 'static,
-    ) -> Result<AttemptResult> {
+    /// Insert new Items and fully replace matching IDs in one snapshot.
+    ///
+    /// The reader must own its input and declare a schema compatible with the
+    /// existing table. The whole table name is the expected Collection ID.
+    /// Empty submissions, duplicate IDs and invalid rows are rejected. A
+    /// repeated post can create another snapshot; there is no automatic retry.
+    ///
+    /// Call this from within a Tokio runtime; otherwise it fails with
+    /// [`Error::AttemptRuntime`] before any work.
+    ///
+    /// Dropping a queued future removes the waiter. An admitted attempt checks
+    /// cancellation before commit, but a blocking reader must first return.
+    /// Once commit starts it continues after cancellation, so a caller that
+    /// drops the future at that point cannot tell whether the commit happened:
+    /// cancellation does not imply rollback. Keep driving the runtime until the
+    /// attempt drains; see [`ItemWriter`] for ownership requirements.
+    ///
+    /// A rejected base is reported as [`Error::CommitConflict`]; start over
+    /// with a new reader. [`Error::CommitUnknown`] or a lost worker
+    /// ([`Error::AttemptWorkerLost`]) leaves the owner blocked, so later posts
+    /// fail with [`Error::AttemptBlocked`] without touching the catalog or the
+    /// reader. A scratch cleanup failure alone does not change the outcome of
+    /// a published post.
+    pub async fn post(&self, input: impl RecordBatchReader + Send + 'static) -> Result<PostResult> {
         let owner = Arc::clone(&self.owner).lock_owned().await;
         match &*owner {
             OwnerState::Ready => {}
@@ -108,8 +151,8 @@ impl AttemptConfig {
     async fn run(
         &self,
         mut input: impl RecordBatchReader,
-        reply: &oneshot::Sender<Result<AttemptResult>>,
-    ) -> Result<AttemptResult> {
+        reply: &oneshot::Sender<Result<PostResult>>,
+    ) -> Result<PostResult> {
         let check_cancelled = || {
             if reply.is_closed() {
                 Err(Error::AttemptCancelled)
@@ -200,7 +243,7 @@ impl AttemptConfig {
                         Ok(()) => {
                             guard::commit(Arc::clone(&self.catalog), &table, additions, removals)
                                 .await
-                                .map(|snapshot_id| AttemptResult {
+                                .map(|snapshot_id| PostResult {
                                     inserted,
                                     replaced,
                                     snapshot_id,

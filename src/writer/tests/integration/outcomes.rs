@@ -31,7 +31,7 @@ async fn conflict_at_refresh_never_replays_and_deletes_only_known_unpublished_da
     let (gate, staged, release) = Gate::new();
     *writer.config.events.before_commit.lock().unwrap() = Some(gate);
     let mut stale =
-        Box::pin(writer.attempt(reader(std::iter::once(Ok(payload(&[("a", "stale.tif")]))))));
+        Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[("a", "stale.tif")]))))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(stale.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, staged).await.unwrap().unwrap();
@@ -81,8 +81,7 @@ async fn cancellation_at_final_checkpoint_cleans_staged_paths_before_follower_ad
     *writer.config.events.before_commit.lock().unwrap() = Some(gate);
     let (close_gate, closing, release_close) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
-    let mut cancelled =
-        Box::pin(writer.attempt(reader(std::iter::once(Ok(batch(&["cancelled"]))))));
+    let mut cancelled = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["cancelled"]))))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, staged).await.unwrap().unwrap();
@@ -94,7 +93,7 @@ async fn cancellation_at_final_checkpoint_cleans_staged_paths_before_follower_ad
         assert!(files.iter().all(|file| !file.exists()));
         assert!(!spool.exists());
     });
-    let mut follower = Box::pin(writer.attempt(reader));
+    let mut follower = Box::pin(writer.post(reader));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     drop(cancelled);
     release.send(()).unwrap();
@@ -130,7 +129,7 @@ async fn dropping_waiter_during_successful_commit_does_not_release_owner_or_dele
     let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
     let writer = fixture.writer_with(recorded.clone());
     let (entered, release) = recorded.pause_next_update();
-    let mut active = Box::pin(writer.attempt(reader(std::iter::once(Ok(batch(&["first"]))))));
+    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["first"]))))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, entered).await.unwrap().unwrap();
@@ -140,10 +139,10 @@ async fn dropping_waiter_during_successful_commit_does_not_release_owner_or_dele
     let mut reader = reader(std::iter::once(Ok(batch(&["second"]))));
     reader.on_schema = Box::new(move || assert!(!spool.exists()));
     drop(active);
-    let mut queued = Box::pin(writer.attempt(untouched_reader()));
+    let mut queued = Box::pin(writer.post(untouched_reader()));
     assert!(queued.as_mut().poll(&mut cx).is_pending());
     drop(queued);
-    let mut follower = Box::pin(writer.attempt(reader));
+    let mut follower = Box::pin(writer.post(reader));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     assert_eq!(
         recorded.calls(),
@@ -206,13 +205,13 @@ async fn unknown_pre_and_post_apply_preserve_files_and_block_followers_even_with
             UpdateFault::BeforeApply(source)
         });
         let (entered, release) = recorded.pause_next_update();
-        let mut active = Box::pin(writer.attempt(reader(std::iter::once(Ok(batch(&["unknown"]))))));
+        let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["unknown"]))))));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(active.as_mut().poll(&mut cx).is_pending());
         timeout(WATCHDOG, entered).await.unwrap().unwrap();
         let [file]: [PathBuf; 1] = data_paths(&table).try_into().unwrap();
         let bytes = fs::read(&file).unwrap();
-        let mut follower = Box::pin(writer.attempt(untouched_reader()));
+        let mut follower = Box::pin(writer.post(untouched_reader()));
         assert!(follower.as_mut().poll(&mut cx).is_pending());
         if drop_waiter {
             drop(active);
@@ -228,7 +227,7 @@ async fn unknown_pre_and_post_apply_preserve_files_and_block_followers_even_with
             matches!(timeout(WATCHDOG, follower).await.unwrap(), Err(Error::AttemptBlocked(table)) if table == fixture.ident)
         );
         assert!(matches!(
-            writer.attempt(untouched_reader()).await,
+            writer.post(untouched_reader()).await,
             Err(Error::AttemptBlocked(_))
         ));
         {
@@ -271,7 +270,7 @@ async fn scratch_cleanup_failure_does_not_turn_publication_into_failure() {
     let writer = fixture.writer();
     let (gate, closing, release) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(gate);
-    let mut active = Box::pin(writer.attempt(reader(std::iter::once(Ok(batch(&["published"]))))));
+    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["published"]))))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, closing).await.unwrap().unwrap();
@@ -303,7 +302,7 @@ async fn unwind_during_forwarded_update_preserves_data_and_closes_scratch() {
     let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
     let writer = fixture.writer_with(recorded.clone());
     let (entered, release) = recorded.pause_next_update();
-    let mut active = Box::pin(writer.attempt(reader(std::iter::once(Ok(batch(&["panic"]))))));
+    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["panic"]))))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(active.as_mut().poll(&mut cx), Poll::Pending));
     timeout(WATCHDOG, entered).await.unwrap().unwrap();
@@ -315,7 +314,7 @@ async fn unwind_during_forwarded_update_preserves_data_and_closes_scratch() {
         Err(Error::AttemptWorkerLost(_))
     ));
     assert!(matches!(
-        writer.attempt(untouched_reader()).await,
+        writer.post(untouched_reader()).await,
         Err(Error::AttemptBlocked(_))
     ));
     assert_eq!(fs::read(file).unwrap(), bytes);
