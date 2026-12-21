@@ -31,6 +31,7 @@ pub struct SearchRequest {
     /// Sort keys in caller order, using exact top-level names; empty means unordered.
     pub sortby: Vec<Sortby>,
     /// Maximum rows; absent means unlimited. Zero returns no rows after full validation.
+    /// At execution the limit must fit both `usize` and `i64`.
     pub limit: Option<u64>,
     /// An explicitly encoded CQL2 filter; only absence means no filter was supplied.
     pub filter: Option<SearchFilter>,
@@ -113,10 +114,10 @@ impl SearchRequest {
 /// Input spelling is preserved until CQL2 parsing, except for whitespace
 /// outside the JSON token. Neither constructor validates CQL2 expressions.
 #[derive(Clone, Debug)]
-pub struct SearchFilter(FilterInput);
+pub struct SearchFilter(pub(super) FilterInput);
 
 #[derive(Clone, Debug)]
-enum FilterInput {
+pub(super) enum FilterInput {
     Text(String),
     Json(Box<RawValue>),
 }

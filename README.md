@@ -1,6 +1,6 @@
 # icestac
 
-icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas and posts Items to existing supported tables.
+icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas, posts Items and searches existing tables.
 
 ## Rust schema conversion
 
@@ -11,6 +11,37 @@ icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas 
 - Additional columns may use types Iceberg supports. The conversion keeps their declared nullability, assigns fresh IDs including for nested fields, and rejects duplicate field names, top-level Iceberg metadata names, and top-level `_icestac_*` names.
 
 Run `cargo test --locked -j 2` with Rust 1.95 or newer. The crate uses Arrow 60.2 and pins an iceberg-rust fork for native v3 geometry conversion. See [tests/schema.rs](tests/schema.rs) for example Arrow fields and an empty-table round trip.
+
+## Rust Item search
+
+`search` uses the current schema and snapshot of the `Table` you pass in. Reload the table yourself to see later commits. The result includes the snapshot ID and projected Arrow schema even if no Items match. Request validation happens before file planning. Check for read and execution errors as you consume the stream.
+
+```rust
+use futures::TryStreamExt;
+use iceberg::table::Table;
+use icestac::{SearchRequest, search};
+use stac::api::Sortby;
+
+async fn latest(table: &Table) -> icestac::Result<usize> {
+    let request = SearchRequest::new()
+        .datetime("2024-01-01T00:00:00Z/..")
+        .sortby(vec![Sortby::desc("datetime")])
+        .limit(100);
+    let mut result = search(table, request).await?;
+    let mut rows = 0;
+    while let Some(batch) = result.batches.try_next().await? {
+        rows += batch.num_rows();
+    }
+    Ok(rows)
+}
+```
+
+- Field names are exact top-level names, including dots. Sorting is global, with nulls last and ascending `id` as the tie-breaker unless you supply an ID order. Without a sort, the order is unspecified.
+- Spatial searches use planar XY intersection. Supply a 2D CRS84 geometry or bbox. A bbox with west greater than east crosses the antimeridian. Invalid candidate geometries can fail the stream.
+- Use `SearchFilter::text` or `SearchFilter::json` for scalar CQL2 filters. The parser can round large integers (for example, `9007199254740993`), leave Text control escapes undecoded or reject backslash-escaped quotes. Use doubled quotes in Text. This is not full CQL2 conformance.
+- `search_with_options` accepts per-search budgets. Defaults are 128 MiB of tracked execution memory and 1 GiB of spill. These add up across concurrent searches and do not cap process RSS. Sorting may write Item data to a private directory under the configured scratch root or the system temporary directory. Exhaust or drop the stream to release it.
+
+See [the reader integration tests](tests/search.rs) for projection, filtering and snapshot examples.
 
 ## Rust Item writes
 

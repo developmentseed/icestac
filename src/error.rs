@@ -53,6 +53,22 @@ pub enum Error {
     #[error("invalid JSON for Item search `filter`: {0}")]
     SearchFilterJson(#[source] serde_json::Error),
 
+    /// A search names a column that does not exist at the top level.
+    #[error("unknown Item search field `{0}`")]
+    UnknownSearchField(String),
+
+    /// A recognized query feature is outside the supported reader subset.
+    #[error("unsupported Item search: {0}")]
+    UnsupportedSearch(String),
+
+    /// A CQL2 filter could not be parsed or type checked.
+    #[error("invalid CQL2 filter: {0}")]
+    InvalidFilter(String),
+
+    /// Search planning or execution failed after request validation.
+    #[error("Item search failed: {0}")]
+    SearchExecution(#[source] Box<dyn std::error::Error + Send + Sync>),
+
     /// A search option does not fit a machine-sized execution setting.
     #[error("Item search option `{field}` does not fit on this platform: {source}")]
     SearchOptionSize {

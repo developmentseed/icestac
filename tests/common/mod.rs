@@ -1,4 +1,4 @@
-//! Shared fixture for integration tests that drive the public writer.
+//! Shared fixture for integration tests that drive the public Item API.
 //!
 //! Everything here uses only the public `icestac` API plus the native Iceberg
 //! catalog and scan, so a test file sees the same surface as a downstream crate.
@@ -54,6 +54,15 @@ impl Fixture {
     /// on the new table.
     #[allow(dead_code)]
     pub async fn with_options(root: Option<&Path>, properties: HashMap<String, String>) -> Self {
+        Self::with_schema(items([], 0).schema_ref(), root, properties).await
+    }
+
+    /// Create a v3 table for a custom flattened Item schema.
+    pub async fn with_schema(
+        schema: &Schema,
+        root: Option<&Path>,
+        properties: HashMap<String, String>,
+    ) -> Self {
         let temp = || match root {
             Some(root) => tempdir_in(root).unwrap(),
             None => tempdir().unwrap(),
@@ -78,7 +87,7 @@ impl Fixture {
             .unwrap();
         let creation = TableCreation::builder()
             .name(COLLECTION.into())
-            .schema(item_schema(items([], 0).schema_ref()).unwrap())
+            .schema(item_schema(schema).unwrap())
             .format_version(FormatVersion::V3)
             .properties(properties)
             .build();
