@@ -12,7 +12,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{BinaryArray, RecordBatch};
 use common::{Fixture, Row, item_id, items, reader, scan_snapshot};
 use futures::TryStreamExt;
-use geo::{Geometry, Point, line_string};
+use geo::{Geometry, Point, line_string, polygon};
 use icestac::{Error, ItemWriter, SearchRequest, SearchResult, search};
 use stac::Bbox;
 use stac::api::{Fields, Sortby};
@@ -266,4 +266,41 @@ async fn files_without_geometry_bounds_are_still_read() {
     remove(&unknown);
     let mut result = search(&table, request()).await.unwrap();
     assert!(result.batches.try_next().await.is_err());
+}
+
+/// Records current behavior, not a decision: post stores a self-intersecting
+/// polygon, and any search that reads its file fails the stream, even when the
+/// query only touches valid Items in that file.
+#[tokio::test]
+async fn invalid_stored_polygon_is_posted_and_fails_searches_that_read_its_file() {
+    let fixture = Fixture::new().await;
+    let writer = fixture.writer();
+    let point = |x, y| Some(wkb(Point::new(x, y)));
+    let bowtie = polygon![
+        (x: 0., y: 0.),
+        (x: 2., y: 2.),
+        (x: 2., y: 0.),
+        (x: 0., y: 2.),
+        (x: 0., y: 0.),
+    ];
+    post(
+        &fixture,
+        &writer,
+        &[
+            (0, point(1., 1.)),
+            (1, Some(wkb(bowtie))),
+            (2, point(5., 5.)),
+        ],
+    )
+    .await;
+    let table = fixture.table().await;
+
+    // The second bbox misses the bowtie but still selects its file.
+    for bbox in [[0., 0., 6., 6.], [4., 4., 6., 6.]] {
+        let request = SearchRequest::new().bbox(Bbox::TwoDimensional(bbox));
+        let mut result = search(&table, request).await.unwrap();
+        let error = result.batches.try_next().await.unwrap_err();
+        assert!(matches!(error, Error::SearchExecution(_)), "{error:?}");
+        assert!(error.to_string().contains("self-intersection"), "{error}");
+    }
 }
