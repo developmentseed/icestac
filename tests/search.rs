@@ -5,7 +5,6 @@ pub mod common;
 mod snapshot;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BinaryArray, Int32Array, RecordBatch, TimestampMillisecondArray};
@@ -13,12 +12,9 @@ use arrow_schema::{Field, Schema};
 use common::{Fixture, item_id, items, reader, scan_snapshot};
 use futures::TryStreamExt;
 use geo::{Geometry, polygon};
-use iceberg::io::{FileIOBuilder, LocalFsStorageFactory, Storage, StorageConfig, StorageFactory};
 use iceberg::spec::{PrimitiveType, Type};
-use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use icestac::{Error, SearchFilter, SearchOptions, SearchRequest, search, search_with_options};
-use serde::{Deserialize, Serialize};
 use stac::Bbox;
 use stac::api::{Fields, Sortby};
 use wkb::writer::{WriteOptions, write_geometry};
@@ -269,36 +265,18 @@ async fn temporal_endpoints_override_instants_independently_and_dots_are_literal
     }
 }
 
-// A fresh FileIO initializes its storage lazily at the first access. Forward
-// to real local storage so the valid control exercises the same manifest.
-#[derive(Debug, Serialize, Deserialize)]
-struct ObservedStorage(#[serde(skip)] Arc<AtomicBool>);
-
-#[typetag::serde]
-impl StorageFactory for ObservedStorage {
-    fn build(&self, config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
-        self.0.store(true, Ordering::SeqCst);
-        LocalFsStorageFactory.build(config)
-    }
-}
-
 #[tokio::test]
-async fn validation_and_empty_shortcuts_do_not_access_storage() {
+async fn validation_and_empty_shortcuts_do_not_read_manifests() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
         .post(reader(&items([1], 1), 1))
         .await
         .unwrap();
-    let accessed = Arc::new(AtomicBool::new(false));
-    let table = Table::builder()
-        .runtime(iceberg::Runtime::current())
-        .identifier(fixture.ident.clone())
-        .metadata(fixture.table().await.metadata_ref())
-        .disable_cache()
-        .file_io(FileIOBuilder::new(Arc::new(ObservedStorage(accessed.clone()))).build())
-        .build()
-        .unwrap();
+    let table = fixture.table().await;
+    // Any manifest read now fails, so only searches that skip planning succeed.
+    let list = table.metadata().current_snapshot().unwrap().manifest_list();
+    std::fs::remove_file(list.strip_prefix("file://").unwrap_or(list)).unwrap();
     let invalid = SearchRequest::new().filter(SearchFilter::text("true OR missing = 2"));
     assert!(matches!(
         search(&table, invalid).await,
@@ -313,15 +291,13 @@ async fn validation_and_empty_shortcuts_do_not_access_storage() {
         assert!(result.snapshot_id.is_some());
         assert!(result.batches.try_next().await.unwrap().is_none());
     }
-    assert!(!accessed.load(Ordering::SeqCst));
     let mut result = search(
         &table,
         SearchRequest::new().filter(SearchFilter::json("true").unwrap()),
     )
     .await
     .unwrap();
-    assert!(result.batches.try_next().await.unwrap().is_some());
-    assert!(accessed.load(Ordering::SeqCst));
+    assert!(result.batches.try_next().await.is_err());
 }
 
 #[tokio::test]
