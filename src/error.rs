@@ -40,6 +40,29 @@ impl Display for Limit {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// A search input has an invalid shape or setting.
+    #[error("invalid Item search input `{field}`: {reason}")]
+    InvalidSearchInput {
+        /// Request parameter or option name.
+        field: &'static str,
+        /// The requirement that the input violated.
+        reason: &'static str,
+    },
+
+    /// A raw JSON filter failed syntax or structural checks.
+    #[error("invalid JSON for Item search `filter`: {0}")]
+    SearchFilterJson(#[source] serde_json::Error),
+
+    /// A search option does not fit a machine-sized execution setting.
+    #[error("Item search option `{field}` does not fit on this platform: {source}")]
+    SearchOptionSize {
+        /// The option that could not be represented.
+        field: &'static str,
+        /// The checked conversion error.
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+
     /// A schema omitted a required column or nested member.
     #[error("missing STAC field `{0}`")]
     MissingField(String),

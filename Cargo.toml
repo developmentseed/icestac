@@ -17,6 +17,9 @@ futures = "0.3"
 # Pin the Arrow 60 mapping for native Iceberg v3 geometry.
 iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "d5b2d854f969cbf9a4cb75e589c5e49a99556915" }
 rusqlite = { version = "0.39", features = ["bundled"] }
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+stac = "0.17.7"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
