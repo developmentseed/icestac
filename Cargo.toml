@@ -17,7 +17,7 @@ chrono = "0.4"
 cql2 = "0.6.1"
 datafusion = { version = "56", default-features = false }
 futures = "0.3"
-geo = "0.33"
+geo = "0.34"
 geo-traits = "0.3"
 geojson = "1"
 # Pin the Arrow 60 mapping for native Iceberg v3 geometry.
