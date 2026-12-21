@@ -316,6 +316,9 @@ impl AttemptConfig {
 
         // On unwind, release the scratch resources explicitly and resume the
         // panic. Neither the scratch contents nor the owner will be reused.
+        // Staged paths live outside the attempt future so a panic after
+        // staging can still report them. `None` means staging never returned.
+        let mut staged = None;
         let work = AssertUnwindSafe(async {
             loop {
                 check_cancelled()?;
@@ -338,6 +341,7 @@ impl AttemptConfig {
             // more after matching and before any rewrite output.
             let rewrite::Staging { outcome, paths } =
                 base.stage(&mut scratch, limits, &check_cancelled).await;
+            let paths = staged.insert(paths);
             let result = match outcome {
                 Err(error) => Err(error),
                 Ok(rewrite::Staged {
@@ -375,8 +379,8 @@ impl AttemptConfig {
                 // Staging cannot publish, and guard guarantees all other
                 // commit errors occurred before forwarding an update.
                 Err(_) => {
-                    for path in paths {
-                        if let Err(source) = table.file_io().delete(&path).await {
+                    for path in paths.iter() {
+                        if let Err(source) = table.file_io().delete(path).await {
                             tracing::warn!(
                                 table = %self.table, attempt = ?scratch.path().file_name(),
                                 phase = "data_cleanup", %path, %source,
@@ -400,7 +404,14 @@ impl AttemptConfig {
         }
         match work {
             Ok(result) => result,
-            Err(panic) => resume_unwind(panic),
+            Err(panic) => {
+                tracing::error!(
+                    table = %self.table, attempt = ?path.file_name(),
+                    phase = "worker_panic", paths = ?staged,
+                    "Item attempt panicked; preserving staged data and blocking owner"
+                );
+                resume_unwind(panic)
+            }
         }
     }
 
