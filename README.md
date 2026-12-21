@@ -38,10 +38,13 @@ async fn latest(table: &Table) -> icestac::Result<usize> {
 
 - Field names are exact top-level names, including dots. Sorting is global, with nulls last and ascending `id` as the tie-breaker unless you supply an ID order. Without a sort, the order is unspecified.
 - Spatial searches use planar XY intersection. Supply a 2D CRS84 geometry or bbox. A bbox with west greater than east crosses the antimeridian. Invalid candidate geometries can fail the stream.
-- Use `SearchFilter::text` or `SearchFilter::json` for scalar CQL2 filters on strings, booleans, numbers, dates and UTC timestamps. Both sides of a comparison must have the same kind: integers and floats compare with each other, but a string never matches a number and a date never matches a timestamp. Mismatches fail before any files are read. The parser can round large integers (for example, `9007199254740993`), leave Text control escapes undecoded or reject backslash-escaped quotes. Use doubled quotes in Text. This is not full CQL2 conformance.
+- Use `SearchFilter::text` or `SearchFilter::json` for scalar CQL2 filters on strings, booleans, numbers, dates and UTC timestamps. Both sides of a comparison must have the same kind: integers and floats compare with each other, but a string never matches a number and a date never matches a timestamp. Mismatches fail before any files are read. The parser can round large integers (for example, `9007199254740993`), leave Text control escapes undecoded or reject backslash-escaped quotes. Use doubled quotes in Text. Floats compare as stored, so a Float32 value written as `0.1` may not equal the literal `0.1`. Spatial, temporal and case-insensitive CQL2 functions return `UnsupportedSearch`, but a CQL2 JSON GeoJSON literal is rejected earlier as `InvalidFilter`. This is not full CQL2 conformance: the Annex A tests that need the prescribed dataset have not been run.
 - `search_with_options` accepts per-search budgets. Defaults are 128 MiB of tracked execution memory and 1 GiB of spill. These add up across concurrent searches and do not cap process RSS. Sorting may write Item data to a private directory under the configured scratch root or the system temporary directory. Exhaust or drop the stream to release it.
 
-See the reader integration tests for [projection, filtering and snapshots](tests/search.rs), [spatial selection](tests/search_spatial.rs) and [sorting and spill](tests/search_sort.rs).
+- Spatial file skipping uses Iceberg geometry bounds only. Item `bbox` columns are never used to select or filter rows, so stale or missing bboxes don't affect results. A file whose geometries are all null has no bounds and is always read.
+- Search has only been tested against local tables. Remote object storage is untested.
+
+See the reader integration tests for [projection, filtering and snapshots](tests/search.rs), [spatial selection](tests/search_spatial.rs), [CQL2 filters](tests/search_cql2.rs) and [sorting and spill](tests/search_sort.rs). The ignored CQL2 tests record the known parser discrepancies.
 
 ## Rust Item writes
 
