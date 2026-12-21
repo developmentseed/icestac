@@ -1,7 +1,8 @@
 //! STAC Item schemas, writes, and searches for Apache Iceberg v3.
 //!
 //! Use [`item_schema`] to prepare a table definition from a flattened Arrow
-//! schema, and [`ItemWriter`] to post Items to an existing supported table.
+//! schema, [`ItemWriter`] to post Items to an existing supported table, and
+//! [`search`] or [`search_with_options`] to search a table snapshot.
 
 #![deny(missing_docs)]
 
