@@ -41,7 +41,7 @@ async fn latest(table: &Table) -> icestac::Result<usize> {
 - Use `SearchFilter::text` or `SearchFilter::json` for scalar CQL2 filters. The parser can round large integers (for example, `9007199254740993`), leave Text control escapes undecoded or reject backslash-escaped quotes. Use doubled quotes in Text. This is not full CQL2 conformance.
 - `search_with_options` accepts per-search budgets. Defaults are 128 MiB of tracked execution memory and 1 GiB of spill. These add up across concurrent searches and do not cap process RSS. Sorting may write Item data to a private directory under the configured scratch root or the system temporary directory. Exhaust or drop the stream to release it.
 
-See [the reader integration tests](tests/search.rs) for projection, filtering and snapshot examples.
+See the reader integration tests for [projection, filtering and snapshots](tests/search.rs), [spatial selection](tests/search_spatial.rs) and [sorting and spill](tests/search_sort.rs).
 
 ## Rust Item writes
 
