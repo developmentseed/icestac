@@ -18,6 +18,7 @@ use iceberg::TableIdent;
 use iceberg::arrow::{arrow_schema_to_schema, arrow_type_to_type, schema_to_arrow_schema};
 use iceberg::spec::{PrimitiveType, Schema as IcebergSchema, Type};
 
+use crate::geometry::valid_parts;
 use crate::schema::{
     item_field_nullable, logical_type, validate_arrow_names, validate_item_name,
     validate_item_shape,
@@ -30,6 +31,7 @@ pub(crate) struct Binding {
     columns: Vec<Column>,
     id: usize,
     collection: usize,
+    geometry: usize,
     collection_name: String,
 }
 
@@ -84,6 +86,9 @@ impl Binding {
             collection: storage
                 .index_of("collection")
                 .map_err(arrow_failure("collection"))?,
+            geometry: storage
+                .index_of("geometry")
+                .map_err(arrow_failure("geometry"))?,
             declared,
             storage,
             columns,
@@ -137,6 +142,15 @@ impl Binding {
                     row,
                     "does not match the target table name",
                 ));
+            }
+        }
+        // Search must be able to evaluate every stored geometry.
+        let geometries = columns[self.geometry]
+            .as_binary_opt::<i64>()
+            .ok_or_else(|| mismatch("geometry", "LargeBinary storage", "other storage"))?;
+        for (row, bytes) in geometries.iter().enumerate() {
+            if let Some(Err(error)) = bytes.map(valid_parts) {
+                return Err(invalid("geometry", row, error.reason()));
             }
         }
         RecordBatch::try_new(Arc::clone(&self.storage), columns).map_err(arrow_failure("<batch>"))

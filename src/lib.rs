@@ -8,6 +8,7 @@
 
 mod binding;
 mod error;
+mod geometry;
 mod schema;
 mod scratch;
 mod search;

@@ -194,7 +194,8 @@ impl ItemWriter {
     ///
     /// The reader must own its input and declare a schema compatible with the
     /// existing table. The whole table name is the expected Collection ID.
-    /// Empty submissions, duplicate IDs and invalid rows are rejected. A
+    /// Empty submissions, duplicate IDs and invalid rows are rejected,
+    /// including geometry that is malformed WKB or fails OGC validity. A
     /// repeated post can create another snapshot; there is no automatic retry.
     ///
     /// Call this from within a Tokio runtime; otherwise it fails with

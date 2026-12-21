@@ -424,6 +424,90 @@ fn dictionary_nulls_empty_ids_and_dotted_collection_identity_use_values() {
 }
 
 #[test]
+fn geometry_is_admitted_only_if_search_can_evaluate_it() {
+    use geo::{Geometry, GeometryCollection, Point, polygon};
+    use wkb::writer::{WriteOptions, write_geometry};
+
+    let wkb = |shape: Geometry| {
+        let mut bytes = Vec::new();
+        write_geometry(&mut bytes, &shape, &WriteOptions::default()).unwrap();
+        bytes
+    };
+    // Little-endian WKB polygon with one ring of four XY coordinates.
+    let raw_ring = |coords: [(f64, f64); 4]| {
+        let mut bytes = vec![1_u8, 3, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0];
+        for (x, y) in coords {
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        bytes
+    };
+    let holed = polygon!(
+        exterior: [(x: 0., y: 0.), (x: 6., y: 0.), (x: 6., y: 6.), (x: 0., y: 6.), (x: 0., y: 0.)],
+        interiors: [[(x: 1., y: 1.), (x: 1., y: 5.), (x: 5., y: 5.), (x: 5., y: 1.), (x: 1., y: 1.)]],
+    );
+    let bowtie =
+        polygon![(x: 0., y: 0.), (x: 2., y: 2.), (x: 2., y: 0.), (x: 0., y: 2.), (x: 0., y: 0.)];
+    // Neighbouring segments overlap. geo 0.34 reports this as a self-intersection.
+    let spike = polygon![(x: 0., y: 0.), (x: 2., y: 0.), (x: 1., y: 0.), (x: 0., y: 0.)];
+    let empty_point = Point::new(f64::NAN, f64::NAN);
+    let collection =
+        GeometryCollection::new_from(vec![empty_point.into(), Point::new(1., 1.).into()]);
+    let mut trailing = POINT.to_vec();
+    trailing.push(0);
+
+    let invalid_shape =
+        "invalid geometry, such as a self-intersecting ring or a non-finite coordinate";
+    let open_ring = "polygon ring is not closed or has fewer than 4 coordinates";
+    for (name, bytes, expected) in [
+        ("holed polygon", wkb(holed.into()), None),
+        (
+            "collection with an empty point",
+            wkb(Geometry::GeometryCollection(collection)),
+            None,
+        ),
+        ("bowtie", wkb(bowtie.into()), Some(invalid_shape)),
+        ("spike", wkb(spike.into()), Some(invalid_shape)),
+        (
+            "non-finite",
+            wkb(Point::new(f64::INFINITY, 0.).into()),
+            Some(invalid_shape),
+        ),
+        (
+            "open ring",
+            raw_ring([(0., 0.), (1., 0.), (1., 1.), (0., 1.)]),
+            Some(open_ring),
+        ),
+        (
+            "trailing bytes",
+            trailing,
+            Some("trailing bytes after the WKB geometry"),
+        ),
+        (
+            "truncated",
+            POINT[..10].to_vec(),
+            Some("malformed WKB geometry"),
+        ),
+    ] {
+        let batch = producer();
+        let field = batch
+            .schema_ref()
+            .field_with_name("geometry")
+            .unwrap()
+            .clone();
+        let values = Arc::new(BinaryArray::from(vec![Some(POINT), Some(bytes.as_slice())]));
+        let normalized = bind(&batch).normalize(&replace(&batch, field, values));
+        match expected {
+            None => assert!(normalized.is_ok(), "{name}: {normalized:?}"),
+            Some(reason) => assert!(
+                matches!(&normalized, Err(Error::InvalidValue { field, row: 1, reason: why }) if field == "geometry" && *why == reason),
+                "{name}: {normalized:?}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn required_child_is_checked_only_under_a_present_parent() {
     let batch = producer();
     let make = |valid: Vec<bool>| {

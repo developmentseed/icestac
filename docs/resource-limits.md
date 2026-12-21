@@ -66,6 +66,20 @@ The key scan and the commit cannot be timed separately through the public API. S
 - Neither limit bounds Parquet row-group buffering, scan buffers or the native add and remove lists. Use the table properties named under Memory for row groups and rolling size, and use process or container limits for RSS.
 - There is no file-count limit. The tests covered tables of up to 524,288 rows in up to 512 files and 1.2 million rows in two to three files. Larger tables and file counts are unmeasured.
 
+## Geometry validation
+
+`post` validates every non-null geometry before spooling it, using geo 0.34's validity check, so the cost depends on vertex count. These are single release runs on the same workstation. Each validated one ring in isolation, outside `post`:
+
+| Ring vertices | Time per geometry |
+| --- | --- |
+| 5 | 0.19 µs |
+| 50 | 1.7 µs |
+| 1,000 | 33 µs |
+| 10,000 | 0.33 ms |
+| 100,000 | 3.6 ms |
+
+That is roughly 35 ns per vertex. For comparison, the 300,000-row case above takes about 19 µs per row, so as an estimate (not measured through `post`) a 50-vertex footprint would add about 9% and a 1,000-vertex polygon would add about 1.7 times the per-row time of that case. Larger geometries also make every other per-row step slower, so the relative share is likely lower. With the point geometries of the scale tests, four runs each before and after the check took 5.6 to 5.8 s, with no difference beyond run-to-run noise. Polygons with many holes or MultiPolygons with many parts also run pairwise checks between rings or parts; those were not measured. Search runs the same check on every candidate row it reads.
+
 ## Costs found by reading the code
 
 The two limits below come from reading the icestac source and the pinned iceberg-rust revision (`d5b2d854`). They have not been measured, and no figures are given for them.

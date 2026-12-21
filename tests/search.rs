@@ -129,46 +129,35 @@ async fn hidden_native_predicates_and_cql_timestamps_agree_at_boundaries() {
 }
 
 #[tokio::test]
-async fn exact_intersection_rejects_holes_and_reports_invalid_candidates_through_the_stream() {
+async fn exact_intersection_excludes_points_inside_polygon_holes() {
     let fixture = Fixture::new().await;
-    let writer = fixture.writer();
-    let valid = polygon!(
+    let holed = polygon!(
         exterior: [(x:0., y:0.), (x:6., y:0.), (x:6., y:6.), (x:0., y:6.), (x:0., y:0.)],
         interiors: [[(x:1., y:1.), (x:1., y:5.), (x:5., y:5.), (x:5., y:1.), (x:1., y:1.)]],
     );
-    let crossed = polygon![(x:0., y:0.), (x:6., y:6.), (x:6., y:0.), (x:0., y:6.), (x:0., y:0.)];
-    for (n, shape) in [valid, crossed].into_iter().enumerate() {
-        let mut bytes = Vec::new();
-        write_geometry(
-            &mut bytes,
-            &Geometry::Polygon(shape),
-            &WriteOptions::default(),
-        )
+    let mut bytes = Vec::new();
+    write_geometry(
+        &mut bytes,
+        &Geometry::Polygon(holed),
+        &WriteOptions::default(),
+    )
+    .unwrap();
+    let base = items([0], 1);
+    let mut columns = base.columns().to_vec();
+    columns[base.schema().index_of("geometry").unwrap()] =
+        Arc::new(BinaryArray::from_iter_values([bytes]));
+    let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
+    fixture.writer().post(reader(&batch, 1)).await.unwrap();
+    let request = SearchRequest::new()
+        .intersects(stac::Geometry::new_point([3., 3.]))
+        .sortby(vec![Sortby::asc("id")]);
+    let root = tempfile::tempdir().unwrap();
+    let options = SearchOptions::default().with_scratch_root(root.path());
+    let mut result = search_with_options(&fixture.table().await, request, options)
+        .await
         .unwrap();
-        let base = items([n], 1);
-        let mut columns = base.columns().to_vec();
-        columns[base.schema().index_of("geometry").unwrap()] =
-            Arc::new(BinaryArray::from_iter_values([bytes]));
-        let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
-        writer.post(reader(&batch, 1)).await.unwrap();
-        let request = SearchRequest::new()
-            .intersects(stac::Geometry::new_point([3., 3.]))
-            .sortby(vec![Sortby::asc("id")]);
-        let root = tempfile::tempdir().unwrap();
-        let options = SearchOptions::default().with_scratch_root(root.path());
-        let mut result = search_with_options(&fixture.table().await, request, options)
-            .await
-            .unwrap();
-        if n == 0 {
-            assert!(result.batches.try_next().await.unwrap().is_none());
-        } else {
-            assert!(matches!(
-                result.batches.try_next().await,
-                Err(Error::SearchExecution(_))
-            ));
-        }
-        assert_eq!(root.path().read_dir().unwrap().count(), 0);
-    }
+    assert!(result.batches.try_next().await.unwrap().is_none());
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }
 
 #[tokio::test]

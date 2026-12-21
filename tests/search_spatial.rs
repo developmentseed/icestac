@@ -268,14 +268,16 @@ async fn files_without_geometry_bounds_are_still_read() {
     assert!(result.batches.try_next().await.is_err());
 }
 
-/// Records current behavior, not a decision: post stores a self-intersecting
-/// polygon, and any search that reads its file fails the stream, even when the
-/// query only touches valid Items in that file.
+/// A geometry that search could not evaluate never reaches the table, so it
+/// cannot fail later searches of the valid Items around it.
 #[tokio::test]
-async fn invalid_stored_polygon_is_posted_and_fails_searches_that_read_its_file() {
+async fn post_rejects_a_self_intersecting_polygon_and_leaves_the_table_unchanged() {
     let fixture = Fixture::new().await;
     let writer = fixture.writer();
     let point = |x, y| Some(wkb(Point::new(x, y)));
+    post(&fixture, &writer, &[(0, point(1., 1.))]).await;
+    let before = fixture.table().await;
+
     let bowtie = polygon![
         (x: 0., y: 0.),
         (x: 2., y: 2.),
@@ -283,24 +285,24 @@ async fn invalid_stored_polygon_is_posted_and_fails_searches_that_read_its_file(
         (x: 0., y: 2.),
         (x: 0., y: 0.),
     ];
-    post(
-        &fixture,
-        &writer,
-        &[
-            (0, point(1., 1.)),
-            (1, Some(wkb(bowtie))),
-            (2, point(5., 5.)),
-        ],
-    )
-    .await;
-    let table = fixture.table().await;
+    let base = items([1, 2], 1);
+    let mut columns = base.columns().to_vec();
+    columns[base.schema().index_of("geometry").unwrap()] = Arc::new(BinaryArray::from_iter(
+        [point(5., 5.), Some(wkb(bowtie))]
+            .iter()
+            .map(Option::as_deref),
+    ));
+    let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
+    let error = writer.post(reader(&batch, 2)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidValue { field, row: 1, .. } if field == "geometry"),
+        "{error:?}"
+    );
 
-    // The second bbox misses the bowtie but still selects its file.
-    for bbox in [[0., 0., 6., 6.], [4., 4., 6., 6.]] {
-        let request = SearchRequest::new().bbox(Bbox::TwoDimensional(bbox));
-        let mut result = search(&table, request).await.unwrap();
-        let error = result.batches.try_next().await.unwrap_err();
-        assert!(matches!(error, Error::SearchExecution(_)), "{error:?}");
-        assert!(error.to_string().contains("self-intersection"), "{error}");
-    }
+    let table = fixture.table().await;
+    assert_eq!(table.metadata(), before.metadata());
+    let full = scan_snapshot(&table, table.metadata().current_snapshot_id().unwrap()).await;
+    let request = SearchRequest::new().bbox(Bbox::TwoDimensional([0., 0., 6., 6.]));
+    let mut result = search(&table, request).await.unwrap();
+    assert_eq!(matches(&mut result, &full).await, expect(&[0]));
 }

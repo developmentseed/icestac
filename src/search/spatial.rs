@@ -1,18 +1,13 @@
 use arrow_array::{BooleanArray, LargeBinaryArray, RecordBatch};
 use arrow_select::filter::filter_record_batch;
 use geo::{BoundingRect, Coord, Geometry, Intersects, Line, Point, Rect, Validation};
-use geo_traits::to_geo::{ToGeoGeometry, ToGeoPoint};
-use geo_traits::{
-    CoordTrait, GeometryCollectionTrait, GeometryTrait, GeometryType as Shape, LineStringTrait,
-    MultiPointTrait, MultiPolygonTrait, PolygonTrait,
-};
 use geojson::{GeometryValue, Position};
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{Datum, GeometryType, PrimitiveLiteral, PrimitiveType, Schema, Type};
 use stac::Bbox;
-use wkb::reader::{Wkb, read_wkb};
 
 use super::{SearchSpatial, execution_error};
+use crate::geometry::valid_parts;
 use crate::{Error, Result};
 
 pub(super) struct SpatialQuery {
@@ -114,61 +109,15 @@ impl SpatialQuery {
                 mask.append_value(false);
                 continue;
             };
-            let wkb = read_wkb(bytes).map_err(execution_error)?;
-            if wkb.buf().len() != bytes.len() {
-                return Err(Error::SearchExecution("trailing geometry WKB bytes".into()));
-            }
-            mask.append_value(self.intersects(&wkb)?);
+            let parts = valid_parts(bytes).map_err(execution_error)?;
+            mask.append_value(
+                parts
+                    .iter()
+                    .any(|part| self.parts.iter().any(|(query, _)| part.intersects(query))),
+            );
         }
         filter_record_batch(&batch, &mask.finish()).map_err(execution_error)
     }
-
-    fn intersects(&self, wkb: &Wkb<'_>) -> Result<bool> {
-        // A single empty point makes try_to_geometry return None for the
-        // entire collection. Keep its siblings, and validate even after a hit.
-        match wkb.as_type() {
-            Shape::GeometryCollection(collection) => {
-                let mut hit = false;
-                for child in collection.geometries() {
-                    hit |= self.intersects(child)?;
-                }
-                return Ok(hit);
-            }
-            Shape::MultiPoint(points) => {
-                let mut hit = false;
-                for point in points.points().filter_map(|p| p.try_to_point()) {
-                    point.check_validation().map_err(execution_error)?;
-                    hit |= self.parts.iter().any(|(query, _)| point.intersects(query));
-                }
-                return Ok(hit);
-            }
-            Shape::Polygon(polygon) => check_rings(polygon)?,
-            Shape::MultiPolygon(multi) => {
-                for polygon in multi.polygons() {
-                    check_rings(polygon)?;
-                }
-            }
-            _ => (),
-        }
-        let Some(shape) = wkb.try_to_geometry() else {
-            return Ok(false);
-        };
-        shape.check_validation().map_err(execution_error)?;
-        Ok(self.parts.iter().any(|(query, _)| shape.intersects(query)))
-    }
-}
-
-// geo-types closes a ring on construction. Don't silently repair stored WKB.
-fn check_rings(polygon: impl PolygonTrait<T = f64>) -> Result<()> {
-    for ring in polygon.exterior().into_iter().chain(polygon.interiors()) {
-        let mut coords = ring.coords();
-        if ring.num_coords() < 4
-            || coords.next().map(|p| p.x_y()) != coords.next_back().map(|p| p.x_y())
-        {
-            return Err(Error::SearchExecution("invalid geometry ring".into()));
-        }
-    }
-    Ok(())
 }
 
 // The pinned Iceberg writer stores each XY bound as two little-endian doubles, not WKB.
