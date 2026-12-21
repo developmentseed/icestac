@@ -65,3 +65,19 @@ The key scan and the commit cannot be timed separately through the public API. S
 - `max_scratch_bytes` should be your scratch budget for one attempt: the measured multiple of the submission's uncompressed Arrow size from above, with headroom. It is checked after each spooled batch, after the spool is finished and once more after matching, so it overshoots by up to one batch and its index growth. In the test, a limit 5% below the measured 367.1 MiB peak (348.7 MiB) was exceeded at 348.9 MiB, after 3.6 s of a post that took 5.6 to 6.8 s without the limit. No snapshot was added, the scratch root was empty, and the same owner then accepted the next post. Growth after the last check, during the rewrite, is not covered.
 - Neither limit bounds Parquet row-group buffering, scan buffers or the native add and remove lists. Use the table properties named under Memory for row groups and rolling size, and use process or container limits for RSS.
 - There is no file-count limit. The tests covered tables of up to 524,288 rows in up to 512 files and 1.2 million rows in two to three files. Larger tables and file counts are unmeasured.
+
+## Costs found by reading the code
+
+The two limits below come from reading the icestac source and the pinned iceberg-rust revision (`d5b2d854`). They have not been measured, and no figures are given for them.
+
+### Manifest reads per post
+
+Every post loads the table from the catalog and then reads the manifest list and every manifest of the current snapshot, one at a time, before it reads any input ([`preflight` in src/writer/rewrite.rs](../src/writer/rewrite.rs)). Each load creates a new Iceberg `Table` with its own empty metadata cache, so nothing is reused from earlier posts. The key scan and, when IDs match, the removal pass reuse that cache within the post, as far as Iceberg's default 32 MiB cache holds the parsed manifests. The native commit then reloads the table, with a new cache, and reads every manifest again to check that no added file is already live. When rows are replaced, it also walks every data manifest to find the removed files, again from the cache where it fits. So each post reads every manifest from storage at least twice.
+
+The number of manifests grows with the number of past posts. In the pinned revision, an overwrite keeps the current manifests, rewrites only the manifests that hold a removed file, drops older manifests that have no live files left, and writes one new manifest for the added files (`MergingSnapshotProducer::apply` in `crates/iceberg/src/transaction/snapshot/merging.rs`). It never merges small manifests together. Each post adds at least one manifest, and a manifest leaves the list only when every file it lists has been replaced, so the metadata read by each post grows roughly with the number of earlier posts. Manifest merging and compaction are maintenance, which the owner does not run and which must not run while an owner is active.
+
+### Datetime searches
+
+A `datetime` bound is pushed down to Iceberg only when the table lacks the matching Item endpoint column ([`overlap` in src/search/scan.rs](../src/search/scan.rs)). The query's start bound is compared with `end_datetime` and its end bound with `start_datetime`, falling back to `datetime` when the endpoint is null. When the endpoint column exists, the bound is evaluated after the rows are read, so Iceberg cannot use it to skip files or row groups. On a table with both `start_datetime` and `end_datetime`, a datetime-only search reads every data file of the snapshot. ID and spatial filters can still skip files.
+
+Search reads data files one at a time (`with_data_file_concurrency_limit(1)` in the same file), so read time grows with the number of files that are not skipped.

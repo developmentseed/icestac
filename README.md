@@ -42,6 +42,7 @@ async fn latest(table: &Table) -> icestac::Result<usize> {
 - `search_with_options` accepts per-search budgets. Defaults are 128 MiB of tracked execution memory and 1 GiB of spill. These add up across concurrent searches and do not cap process RSS. Sorting may write Item data to a private directory under the configured scratch root or the system temporary directory. Exhaust or drop the stream to release it.
 
 - Spatial file skipping uses Iceberg geometry bounds only. Item `bbox` columns are never used to select or filter rows, so stale or missing bboxes don't affect results. A file whose geometries are all null has no bounds and is always read.
+- A datetime bound skips files only when the table lacks the matching `start_datetime` or `end_datetime` column. Otherwise it is evaluated after the read, so a datetime-only search reads every data file. Files are read one at a time. See [Resource limits](docs/resource-limits.md#datetime-searches).
 - Search has only been tested against local tables. Remote object storage is untested.
 
 See the reader integration tests for [projection, filtering and snapshots](tests/search.rs), [spatial selection](tests/search_spatial.rs), [CQL2 filters](tests/search_cql2.rs) and [sorting and spill](tests/search_sort.rs). The ignored CQL2 tests record the known parser discrepancies.
@@ -59,6 +60,7 @@ Resource use is measured, not guaranteed: `post` is not constant-memory and has 
 - Scratch holds the normalized submission and an ID index, so it grows with the submitted rows, not the table: about 1.3 times the Arrow IPC size (1.06 to 1.3 measured) and far above the final Parquet size.
 - Peak RSS stays near 40 to 60 MiB with 512-row batches and 1 MiB row groups. It rises to about 3.5 to 5 times the batch's Arrow size for large batches, and to about 100 MiB or more with the 128 MiB default row groups.
 - Rewrite cost follows the touched files, not the touched rows, and every post scans the ID of every live row.
+- Every post reads every manifest of the current snapshot at least twice, and the pinned Iceberg overwrite never merges manifests, so this metadata grows with the number of past posts. This comes from reading the code, not from measurement; see [Manifest reads per post](docs/resource-limits.md#manifest-reads-per-post).
 - `WriterLimits` are early guard rails. Set `max_batch_bytes` from your RSS budget and `max_scratch_bytes` to your scratch budget for one attempt. Neither bounds Parquet buffers, and `max_scratch_bytes` is checked only between batches and after matching.
 
 **Prerequisites**
