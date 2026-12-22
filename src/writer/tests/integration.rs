@@ -22,6 +22,7 @@ use super::*;
 use crate::writer::guard::tests::RecordingCatalog;
 use crate::writer::rewrite::faults;
 
+mod compact;
 mod outcomes;
 mod rewrite_faults;
 

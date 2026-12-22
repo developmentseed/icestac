@@ -14,9 +14,16 @@ use iceberg::{
 
 use crate::{Error, Result};
 
-/// Drive one native overwrite. Only `CommitUnknown` requires preserving staged
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Overwrite,
+    Replace,
+}
+
+/// Drive one native transaction. Only `CommitUnknown` requires preserving staged
 /// files and blocking the owner; all other errors occurred before forwarding.
-pub(super) async fn commit(
+pub(super) async fn publish(
+    action: Action,
     catalog: Arc<dyn Catalog>,
     base: &Table,
     additions: Vec<DataFile>,
@@ -28,12 +35,19 @@ pub(super) async fn commit(
         source: Box::new(source),
     };
     let tx = Transaction::new(base);
-    let tx = tx
-        .overwrite()
-        .add_data_files(additions)
-        .delete_data_files(removals)
-        .apply(tx)
-        .map_err(failed)?;
+    let tx = match action {
+        Action::Overwrite => tx
+            .overwrite()
+            .add_data_files(additions)
+            .delete_data_files(removals)
+            .apply(tx),
+        Action::Replace => tx
+            .rewrite_files()
+            .add_data_files(additions)
+            .delete_data_files(removals)
+            .apply(tx),
+    }
+    .map_err(failed)?;
     let guard = CommitCatalog {
         catalog,
         base,
@@ -75,7 +89,7 @@ pub(super) async fn commit(
         }),
         Evidence::NotLoaded | Evidence::Loading | Evidence::Verified => Err(failed(native_error(
             native,
-            "native overwrite did not forward an update",
+            "native transaction did not forward an update",
         ))),
     }
 }

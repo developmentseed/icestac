@@ -22,6 +22,35 @@ use parquet_geospatial::{WkbMetadata, WkbType};
 use tempfile::TempDir;
 
 use super::*;
+
+async fn preflight<'a>(
+    table: &'a Table,
+    requested: &TableIdent,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<RewriteBase<'a>> {
+    inspect(table, requested, check, |_| {}).await
+}
+
+#[derive(Debug)]
+struct Staging {
+    outcome: Result<Staged>,
+    paths: Vec<String>,
+}
+
+impl RewriteBase<'_> {
+    async fn stage(
+        &self,
+        scratch: &mut Scratch,
+        mode: WriteMode,
+        limits: WriterLimits,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Staging {
+        let paths = Arc::default();
+        let outcome = self.stage_files(scratch, mode, limits, check, &paths).await;
+        let paths = Arc::try_unwrap(paths).unwrap().into_inner().unwrap();
+        Staging { outcome, paths }
+    }
+}
 use crate::item_schema;
 
 const POINT: &[u8] = &[
@@ -779,7 +808,13 @@ async fn split_tasks_cover_one_file_once_even_when_read_out_of_order() {
         split(0, boundary),
     ]));
     let count = base
-        .rewrite_survivors(&mut scratch, tasks, &layout, &mut writer, &no_cancel)
+        .rewrite_survivors(
+            &mut Source::Post(&mut scratch),
+            tasks,
+            &layout,
+            &mut writer,
+            &no_cancel,
+        )
         .await
         .unwrap();
     let files = writer.close().await.unwrap();

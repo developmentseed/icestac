@@ -51,19 +51,18 @@ pub(super) struct Staged {
     pub(super) removals: Vec<DataFile>,
 }
 
-/// Always return exact paths handed to the writer, even if no descriptors could be closed.
-/// A path may not exist if its file initialization failed. Only the attempt owner decides cleanup.
-#[derive(Debug)]
-pub(super) struct Staging {
-    pub(super) outcome: Result<Staged>,
-    pub(super) paths: Vec<String>,
+enum Source<'a> {
+    Post(&'a mut Scratch),
+    Compact(&'a [DataFile; 2]),
 }
 
-/// Admit the target from metadata alone, before obtaining even the reader's schema.
-pub(super) async fn preflight<'a>(
+/// Visit live descriptors during admission. Finish checking all manifests even
+/// when the caller has already selected a compaction pair.
+pub(super) async fn inspect<'a>(
     table: &'a Table,
     requested: &TableIdent,
     check: &dyn Fn() -> Result<()>,
+    mut visit: impl FnMut(&DataFile),
 ) -> Result<RewriteBase<'a>> {
     check()?;
     let metadata = table.metadata();
@@ -173,6 +172,7 @@ pub(super) async fn preflight<'a>(
             if file.key_metadata().is_some() {
                 return Err(layout("encrypted data files are not supported"));
             }
+            visit(file);
             live_rows = live_rows.checked_add(file.record_count()).ok_or_else(|| {
                 Error::rewrite_coverage(Some(file.file_path()), "base record count overflow")
             })?;
@@ -184,32 +184,7 @@ pub(super) async fn preflight<'a>(
 impl RewriteBase<'_> {
     /// Match and stage one finished spool, closing the writer on every normal exit.
     /// Whether it succeeds or fails, the caller must discard this scratch, not retry it.
-    pub(super) async fn stage(
-        &self,
-        scratch: &mut Scratch,
-        mode: WriteMode,
-        limits: WriterLimits,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Staging {
-        let paths = Arc::new(Mutex::new(Vec::new()));
-        let outcome = self.stage_files(scratch, mode, limits, check, &paths).await;
-        let paths = Arc::try_unwrap(paths)
-            .expect("staging writer released path tracker")
-            .into_inner()
-            .expect("staging path tracker lock");
-        if let Err(source) = &outcome
-            && !paths.is_empty()
-        {
-            tracing::warn!(
-                table = %self.table.identifier(), attempt = ?scratch.path().file_name(),
-                phase = "stage_rewrite", path = ?paths.last(), staged_paths = paths.len(),
-                source = %source, "staging stopped; unpublished files may remain until cleanup"
-            );
-        }
-        Staging { outcome, paths }
-    }
-
-    async fn stage_files(
+    pub(super) async fn stage_files(
         &self,
         scratch: &mut Scratch,
         mode: WriteMode,
@@ -306,6 +281,49 @@ impl RewriteBase<'_> {
             Error::rewrite_coverage(None, "more matched rows than submitted rows")
         })?;
 
+        let additions = self
+            .output(
+                Source::Post(scratch),
+                !removals.is_empty(),
+                submitted,
+                check,
+                paths,
+            )
+            .await?;
+        Ok(Staged {
+            inserted,
+            replaced,
+            additions,
+            removals,
+        })
+    }
+
+    pub(super) async fn compact(
+        &self,
+        pair: [DataFile; 2],
+        check: &dyn Fn() -> Result<()>,
+        paths: &Arc<Mutex<Vec<String>>>,
+    ) -> Result<Staged> {
+        let additions = self
+            .output(Source::Compact(&pair), true, 0, check, paths)
+            .await?;
+        Ok(Staged {
+            inserted: 0,
+            replaced: 0,
+            additions,
+            removals: Vec::from(pair),
+        })
+    }
+
+    async fn output(
+        &self,
+        mut source: Source<'_>,
+        scan_files: bool,
+        submitted: u64,
+        check: &dyn Fn() -> Result<()>,
+        paths: &Arc<Mutex<Vec<String>>>,
+    ) -> Result<Vec<DataFile>> {
+        let table = self.table;
         let physical = table
             .current_schema_ref()
             .as_ref()
@@ -321,7 +339,7 @@ impl RewriteBase<'_> {
             schema_to_arrow_schema(&physical).map_err(native("resolve Arrow lineage schema"))?,
         );
         let mut tasks = None;
-        if replaced != 0 {
+        if scan_files {
             let names = layout
                 .fields()
                 .iter()
@@ -378,10 +396,13 @@ impl RewriteBase<'_> {
             check()?;
             let survivors = match tasks {
                 Some(tasks) => {
-                    self.rewrite_survivors(scratch, tasks, &layout, &mut writer, check)
+                    self.rewrite_survivors(&mut source, tasks, &layout, &mut writer, check)
                         .await?
                 }
                 None => 0,
+            };
+            let Source::Post(scratch) = &mut source else {
+                return Ok(survivors);
             };
             scratch.verify_removals(check)?;
             let mut replay = scratch.replay(check)?;
@@ -419,7 +440,7 @@ impl RewriteBase<'_> {
             Err(primary) => {
                 if let Err(source) = closed {
                     tracing::warn!(
-                        table = %table.identifier(), attempt = ?scratch.path().file_name(),
+                        table = %table.identifier(),
                         phase = "close_rewrite", path = ?paths.lock().expect("staging path tracker lock").last(),
                         source = %source, "could not close Item rewrite writer after staging stopped"
                     );
@@ -446,17 +467,12 @@ impl RewriteBase<'_> {
                 "staged file paths or row count differ from writer output",
             ));
         }
-        Ok(Staged {
-            inserted,
-            replaced,
-            additions,
-            removals,
-        })
+        Ok(additions)
     }
 
     async fn rewrite_survivors(
         &self,
-        scratch: &mut Scratch,
+        source: &mut Source<'_>,
         mut tasks: FileScanTaskStream,
         layout: &SchemaRef,
         writer: &mut StagingWriter,
@@ -467,6 +483,8 @@ impl RewriteBase<'_> {
             .reader_builder()
             .with_options(scan_options())
             .build();
+        // Compaction has no SQLite range index. Require contiguous tasks per input.
+        let mut covered = [0_i64; 2];
         let mut survivors = 0_u64;
         loop {
             check()?;
@@ -476,8 +494,29 @@ impl RewriteBase<'_> {
                 .map_err(native("read affected file scan task"))?;
             check()?;
             let Some(task) = next else { break };
-            let Some(expected) = scratch.affected_records(task.data_file_path())? else {
-                continue;
+            let (expected, cursor) = match source {
+                Source::Post(scratch) => {
+                    let Some(rows) = scratch.affected_records(task.data_file_path())? else {
+                        continue;
+                    };
+                    (rows, None)
+                }
+                Source::Compact(pair) => {
+                    let Some((file, cursor)) = pair
+                        .iter()
+                        .zip(&mut covered)
+                        .find(|(file, _)| file.file_path() == task.data_file_path())
+                    else {
+                        continue;
+                    };
+                    let rows = i64::try_from(file.record_count()).map_err(|_| {
+                        Error::rewrite_coverage(
+                            Some(file.file_path()),
+                            "record count exceeds position range",
+                        )
+                    })?;
+                    (rows, Some(cursor))
+                }
             };
             let path = task.data_file_path().to_owned();
             if !task.deletes().is_empty() || task.predicate().is_some() {
@@ -500,7 +539,6 @@ impl RewriteBase<'_> {
                     .map_err(native("read affected file rows"))?;
                 check()?;
                 let Some(batch) = next else { break };
-                let ids = item_ids(&batch)?;
                 let row_ids = longs(&batch, RESERVED_COL_NAME_ROW_ID)?;
                 let ordinals = longs(&batch, RESERVED_COL_NAME_POS)?;
                 for (file, ordinal) in file_paths(&batch)?.zip(ordinals.iter()) {
@@ -520,10 +558,28 @@ impl RewriteBase<'_> {
                     }
                     range.end += 1;
                 }
-                let keep = scratch.consume_matches(&path, ids.iter().zip(row_ids.iter()), check)?;
-                if !keep.contains(&true) {
-                    continue;
-                }
+                let keep = match source {
+                    Source::Post(scratch) => {
+                        let mask = scratch.consume_matches(
+                            &path,
+                            item_ids(&batch)?.iter().zip(row_ids.iter()),
+                            check,
+                        )?;
+                        if !mask.contains(&true) {
+                            continue;
+                        }
+                        Some(mask)
+                    }
+                    Source::Compact(_) => {
+                        if row_ids.iter().any(|id| id.is_none_or(|n| n < 0)) {
+                            return Err(Error::rewrite_coverage(
+                                Some(&path),
+                                "invalid compaction row ID",
+                            ));
+                        }
+                        None
+                    }
+                };
                 let mut columns = Vec::with_capacity(layout.fields().len());
                 for field in layout.fields() {
                     let array = column(&batch, field.name())?;
@@ -536,12 +592,12 @@ impl RewriteBase<'_> {
                                 source,
                             }
                         })?;
-                        if sequence
-                            .as_primitive::<Int64Type>()
-                            .iter()
-                            .zip(&keep)
-                            .any(|(value, keep)| *keep && value.is_none_or(|v| v < 0))
-                        {
+                        if sequence.as_primitive::<Int64Type>().iter().enumerate().any(
+                            |(i, value)| {
+                                keep.as_ref().is_none_or(|mask| mask[i])
+                                    && value.is_none_or(|v| v < 0)
+                            },
+                        ) {
                             return Err(Error::rewrite_coverage(
                                 Some(&path),
                                 "missing or invalid survivor sequence",
@@ -553,7 +609,10 @@ impl RewriteBase<'_> {
                     }
                 }
                 let kept = RecordBatch::try_new(layout.clone(), columns)
-                    .and_then(|physical| filter_record_batch(&physical, &BooleanArray::from(keep)))
+                    .and_then(|physical| match keep {
+                        Some(mask) => filter_record_batch(&physical, &BooleanArray::from(mask)),
+                        None => Ok(physical),
+                    })
                     .map_err(|source| Error::RewriteArrow {
                         operation: "assemble survivor batch",
                         source,
@@ -567,9 +626,27 @@ impl RewriteBase<'_> {
                 check()?;
             }
             if let Some(positions) = positions {
-                scratch.record_scan_range(&path, expected, positions)?;
+                if let Some(cursor) = cursor {
+                    if positions.start != *cursor {
+                        return Err(Error::rewrite_coverage(
+                            Some(&path),
+                            "out-of-order compaction task",
+                        ));
+                    }
+                    *cursor = positions.end;
+                } else if let Source::Post(scratch) = source {
+                    scratch.record_scan_range(&path, expected, positions)?;
+                }
                 check()?;
             }
+        }
+        if let Source::Compact(pair) = source
+            && !covered
+                .into_iter()
+                .map(|n| n as u64)
+                .eq(pair.iter().map(DataFile::record_count))
+        {
+            return Err(Error::rewrite_coverage(None, "incomplete compaction group"));
         }
         Ok(survivors)
     }

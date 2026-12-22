@@ -2,11 +2,12 @@
 
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as PathLock};
 use std::thread;
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use futures::FutureExt;
+use iceberg::table::Table;
 use iceberg::{Catalog, Error as IcebergError, ErrorKind, TableIdent};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot};
@@ -17,6 +18,23 @@ use crate::{Error, Limit, Result};
 
 mod guard;
 mod rewrite;
+
+enum Attempt {
+    Post(Box<dyn RecordBatchReader + Send>, WriteMode, WriterLimits),
+    Compact { remaining: u64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Compaction {
+    NoPair,
+    NoReduction,
+    Replaced(i64),
+}
+
+enum Outcome {
+    Posted(PostResult),
+    Compacted(Compaction),
+}
 
 /// How [`ItemWriter::post`] handles IDs already in the table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,6 +250,25 @@ impl ItemWriter {
         input: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
     ) -> Result<PostResult> {
+        match self
+            .attempt(Attempt::Post(Box::new(input), mode, self.limits))
+            .await?
+        {
+            Outcome::Posted(result) => Ok(result),
+            Outcome::Compacted(_) => unreachable!("post cannot compact"),
+        }
+    }
+
+    // Private until scheduling and cross-invocation ownership are defined.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn compact(&self, bytes: u64) -> Result<Compaction> {
+        match self.attempt(Attempt::Compact { remaining: bytes }).await? {
+            Outcome::Compacted(result) => Ok(result),
+            Outcome::Posted(_) => unreachable!("compaction cannot post"),
+        }
+    }
+
+    async fn attempt(&self, request: Attempt) -> Result<Outcome> {
         let owner = Arc::clone(&self.owner).lock_owned().await;
         match &*owner {
             OwnerState::Ready => {}
@@ -244,7 +281,6 @@ impl ItemWriter {
         let runtime =
             Handle::try_current().map_err(|source| Error::AttemptRuntime(Box::new(source)))?;
         let config = Arc::clone(&self.config);
-        let limits = self.limits;
         let (reply, result) = oneshot::channel();
         thread::Builder::new()
             .name("icestac-attempt".into())
@@ -253,7 +289,7 @@ impl ItemWriter {
                 // A Tokio mutex doesn't poison on unwind. Never mark the
                 // owner ready until the attempt and its teardown have stopped.
                 *owner = OwnerState::Blocked;
-                let result = runtime.block_on(config.run(input, mode, limits, &reply));
+                let result = runtime.block_on(config.run(request, &reply));
                 *owner = match &result {
                     Err(Error::CommitUnknown { source, .. }) => {
                         OwnerState::CommitUnknown(Arc::clone(source))
@@ -273,11 +309,9 @@ impl ItemWriter {
 impl AttemptConfig {
     async fn run(
         &self,
-        mut input: impl RecordBatchReader,
-        mode: WriteMode,
-        limits: WriterLimits,
-        reply: &oneshot::Sender<Result<PostResult>>,
-    ) -> Result<PostResult> {
+        mut request: Attempt,
+        reply: &oneshot::Sender<Result<Outcome>>,
+    ) -> Result<Outcome> {
         let check_cancelled = || {
             if reply.is_closed() {
                 Err(Error::AttemptCancelled)
@@ -303,8 +337,163 @@ impl AttemptConfig {
         })?;
         // Keep the native Table as the planning base: its identifier, metadata,
         // metadata location and (possibly absent) snapshot belong together.
-        let base = rewrite::preflight(&table, &self.table, &check_cancelled).await?;
+        let mut group = Vec::new();
+        let base = rewrite::inspect(&table, &self.table, &check_cancelled, |file| {
+            if let Attempt::Compact { remaining } = &mut request {
+                let size = file.file_size_in_bytes();
+                if group.len() < 2 && size > 0 && size <= *remaining && file.record_count() > 0 {
+                    *remaining -= size;
+                    group.push(file.clone());
+                }
+            }
+        })
+        .await?;
         check_cancelled()?;
+        // Keep the tracker outside the unwind boundary, including during stage.
+        let mut paths = Arc::new(PathLock::new(Vec::new()));
+        let mut scratch = None;
+        let work = AssertUnwindSafe(async {
+            let result = async {
+                let (action, staged) = match &mut request {
+                    Attempt::Compact { .. } => {
+                        Binding::validate_committed(table.metadata().current_schema())?;
+                        let Ok(pair) = group.try_into() else {
+                            return Ok(Outcome::Compacted(Compaction::NoPair));
+                        };
+                        (
+                            guard::Action::Replace,
+                            base.compact(pair, &check_cancelled, &paths).await?,
+                        )
+                    }
+                    Attempt::Post(input, mode, limits) => {
+                        let spool = self.spool(
+                            &table,
+                            input.as_mut(),
+                            *limits,
+                            &check_cancelled,
+                            &mut scratch,
+                        )?;
+                        (
+                            guard::Action::Overwrite,
+                            base.stage_files(spool, *mode, *limits, &check_cancelled, &paths)
+                                .await?,
+                        )
+                    }
+                };
+                let rewrite::Staged {
+                    inserted,
+                    replaced,
+                    additions,
+                    removals,
+                } = staged;
+                if matches!(action, guard::Action::Replace) && additions.len() != 1 {
+                    return Ok(Outcome::Compacted(Compaction::NoReduction));
+                }
+                #[cfg(test)]
+                self.events.committing();
+                // Once admitted, finish publication even if the waiter disappears.
+                check_cancelled()?;
+                let snapshot_id = guard::publish(
+                    action,
+                    Arc::clone(&self.catalog),
+                    &table,
+                    additions,
+                    removals,
+                )
+                .await?;
+                Ok(match action {
+                    guard::Action::Overwrite => Outcome::Posted(PostResult {
+                        inserted,
+                        replaced,
+                        snapshot_id,
+                    }),
+                    guard::Action::Replace => Outcome::Compacted(Compaction::Replaced(snapshot_id)),
+                })
+            }
+            .await;
+            // The writer is closed. Borrow paths without a lock across I/O.
+            let paths = Arc::get_mut(&mut paths)
+                .expect("staging writer released path tracker")
+                .get_mut()
+                .expect("staging path tracker lock");
+            self.finish_data(&table, scratch.as_ref(), paths, &result)
+                .await;
+            result
+        })
+        .catch_unwind()
+        .await;
+        if work.is_err() {
+            let paths = paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracing::error!(
+                table = %self.table, attempt = ?scratch.as_ref().and_then(|s| s.path().file_name()),
+                phase = "worker_panic", paths = ?*paths,
+                "Item attempt panicked; preserving staged data and blocking owner"
+            );
+        }
+        if let Some(scratch) = scratch {
+            let dir = scratch.path().to_owned();
+            #[cfg(test)]
+            self.events.closing();
+            if let Err(error) = scratch.close() {
+                self.warn_scratch_cleanup("scratch_cleanup", Some(&dir), &error);
+            }
+        }
+        match work {
+            Ok(result) => result,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    /// Delete only paths known to be unpublished. A forwarded update without
+    /// a verified acknowledgement can still make every staged file live.
+    async fn finish_data(
+        &self,
+        table: &Table,
+        scratch: Option<&Scratch>,
+        paths: &[String],
+        result: &Result<Outcome>,
+    ) {
+        let attempt = scratch.and_then(|s| s.path().file_name());
+        match result {
+            Ok(Outcome::Posted(_) | Outcome::Compacted(Compaction::Replaced(_))) => return,
+            Err(Error::CommitUnknown { source, .. }) => {
+                tracing::error!(
+                    table = %self.table, ?attempt, phase = "commit_unknown", ?paths, %source,
+                    "Item commit outcome is unknown; preserving staged data and blocking owner"
+                );
+                return;
+            }
+            Ok(Outcome::Compacted(Compaction::NoReduction | Compaction::NoPair)) => {}
+            Err(source) => {
+                if !paths.is_empty() {
+                    tracing::warn!(
+                        table = %self.table, ?attempt, phase = "unpublished_rewrite",
+                        path = ?paths.last(), staged_paths = paths.len(), %source,
+                        "Item rewrite stopped; unpublished files may remain until cleanup"
+                    );
+                }
+            }
+        }
+        for path in paths {
+            if let Err(source) = table.file_io().delete(path).await {
+                tracing::warn!(
+                    table = %self.table, ?attempt, phase = "data_cleanup", %path, %source,
+                    "could not remove unpublished Item data file"
+                );
+            }
+        }
+    }
+
+    fn spool<'a>(
+        &self,
+        table: &Table,
+        input: &mut dyn RecordBatchReader,
+        limits: WriterLimits,
+        check_cancelled: &dyn Fn() -> Result<()>,
+        slot: &'a mut Option<Scratch>,
+    ) -> Result<&'a mut Scratch> {
         let declared = input.schema();
         check_cancelled()?;
         let binding = Binding::new(
@@ -314,7 +503,7 @@ impl AttemptConfig {
         );
         check_cancelled()?;
         let binding = binding?;
-        let mut scratch = match Scratch::new(&self.scratch_root, binding.storage_schema()) {
+        let scratch = match Scratch::new(&self.scratch_root, binding.storage_schema()) {
             Ok(scratch) => scratch,
             Err(error) => {
                 // Report a failed teardown even when cancellation makes the
@@ -330,109 +519,27 @@ impl AttemptConfig {
                 return Err(error);
             }
         };
+        let scratch = slot.insert(scratch);
         #[cfg(test)]
-        self.events.scratch_created(&mut scratch);
-
-        // On unwind, release the scratch resources explicitly and resume the
-        // panic. Neither the scratch contents nor the owner will be reused.
-        // Staged paths live outside the attempt future so a panic after
-        // staging can still report them. `None` means staging never returned.
-        let mut staged = None;
-        let work = AssertUnwindSafe(async {
-            loop {
-                check_cancelled()?;
-                let batch = input.next();
-                check_cancelled()?;
-                let Some(batch) = batch else { break };
-                let batch = batch.map_err(Error::Reader)?;
-                limits.check_batch(&batch)?;
-                let normalized = binding.normalize(&batch);
-                check_cancelled()?;
-                let written = scratch.push(&normalized?);
-                check_cancelled()?;
-                written?;
-                limits.check_scratch(&scratch)?;
-            }
+        self.events.scratch_created(scratch);
+        loop {
             check_cancelled()?;
-            scratch.finish()?;
-            limits.check_scratch(&scratch)?;
-            // The key scan grows the index, so staging checks the limit once
-            // more after matching and before any rewrite output.
-            let rewrite::Staging { outcome, paths } = base
-                .stage(&mut scratch, mode, limits, &check_cancelled)
-                .await;
-            let paths = staged.insert(paths);
-            let result = match outcome {
-                Err(error) => Err(error),
-                Ok(rewrite::Staged {
-                    inserted,
-                    replaced,
-                    additions,
-                    removals,
-                }) => {
-                    #[cfg(test)]
-                    self.events.committing();
-                    match check_cancelled() {
-                        Err(cancelled) => Err(cancelled),
-                        // This checkpoint is the boundary. Once admitted, drive
-                        // native commit and classify the result without checking
-                        // the waiter again, even if it stopped waiting.
-                        Ok(()) => {
-                            guard::commit(Arc::clone(&self.catalog), &table, additions, removals)
-                                .await
-                                .map(|snapshot_id| PostResult {
-                                    inserted,
-                                    replaced,
-                                    snapshot_id,
-                                })
-                        }
-                    }
-                }
-            };
-            match &result {
-                Ok(_) => {}
-                Err(Error::CommitUnknown { source, .. }) => tracing::error!(
-                    table = %self.table, attempt = ?scratch.path().file_name(),
-                    phase = "commit_unknown", paths = ?paths, %source,
-                    "Item commit outcome is unknown; preserving staged data and blocking owner"
-                ),
-                // Staging cannot publish, and guard guarantees all other
-                // commit errors occurred before forwarding an update.
-                Err(_) => {
-                    for path in paths.iter() {
-                        if let Err(source) = table.file_io().delete(path).await {
-                            tracing::warn!(
-                                table = %self.table, attempt = ?scratch.path().file_name(),
-                                phase = "data_cleanup", %path, %source,
-                                "could not remove unpublished Item data file"
-                            );
-                        }
-                    }
-                }
-            }
-            result
-        })
-        .catch_unwind()
-        .await;
-
-        // Teardown is secondary and runs under the owner guard on every exit.
-        #[cfg(test)]
-        self.events.closing();
-        let path = scratch.path().to_owned();
-        if let Err(error) = scratch.close() {
-            self.warn_scratch_cleanup("scratch_cleanup", Some(&path), &error);
+            let batch = input.next();
+            check_cancelled()?;
+            let Some(batch) = batch else { break };
+            let batch = batch.map_err(Error::Reader)?;
+            limits.check_batch(&batch)?;
+            let normalized = binding.normalize(&batch);
+            check_cancelled()?;
+            let written = scratch.push(&normalized?);
+            check_cancelled()?;
+            written?;
+            limits.check_scratch(scratch)?;
         }
-        match work {
-            Ok(result) => result,
-            Err(panic) => {
-                tracing::error!(
-                    table = %self.table, attempt = ?path.file_name(),
-                    phase = "worker_panic", paths = ?staged,
-                    "Item attempt panicked; preserving staged data and blocking owner"
-                );
-                resume_unwind(panic)
-            }
-        }
+        check_cancelled()?;
+        scratch.finish()?;
+        limits.check_scratch(scratch)?;
+        Ok(scratch)
     }
 
     fn warn_scratch_cleanup(&self, phase: &'static str, attempt_dir: Option<&Path>, error: &Error) {

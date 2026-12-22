@@ -36,11 +36,8 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn new(
-        committed: &IcebergSchema,
-        declared: SchemaRef,
-        table: &TableIdent,
-    ) -> Result<Self> {
+    /// Check the stored Item schema without requiring incoming rows or a reader.
+    pub(crate) fn validate_committed(committed: &IcebergSchema) -> Result<()> {
         for field in committed.as_struct().fields() {
             validate_item_name(&field.name)?;
             if let Some(nullable) = item_field_nullable(&field.name)
@@ -53,10 +50,6 @@ impl Binding {
                 ));
             }
         }
-        for field in declared.fields() {
-            validate_item_name(field.name())?;
-        }
-        validate_arrow_names(&declared)?;
 
         // The pin represents oversized Iceberg fixed fields as LargeBinary,
         // which would otherwise erase their fixed-length constraint here.
@@ -79,6 +72,19 @@ impl Binding {
                 "different identifier fields",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn new(
+        committed: &IcebergSchema,
+        declared: SchemaRef,
+        table: &TableIdent,
+    ) -> Result<Self> {
+        Self::validate_committed(committed)?;
+        for field in declared.fields() {
+            validate_item_name(field.name())?;
+        }
+        validate_arrow_names(&declared)?;
         let storage = Arc::new(schema_to_arrow_schema(committed)?);
         let columns = bind_columns(declared.fields(), storage.fields(), "")?;
         Ok(Self {

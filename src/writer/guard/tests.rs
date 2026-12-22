@@ -26,6 +26,15 @@ use tokio::time::timeout;
 
 use super::*;
 
+async fn commit(
+    catalog: Arc<dyn Catalog>,
+    base: &Table,
+    additions: Vec<DataFile>,
+    removals: Vec<DataFile>,
+) -> Result<i64> {
+    publish(Action::Overwrite, catalog, base, additions, removals).await
+}
+
 #[derive(Debug)]
 pub(in crate::writer) enum UpdateFault {
     BeforeApply(IcebergError),

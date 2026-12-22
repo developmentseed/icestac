@@ -21,7 +21,7 @@ geo = "0.34"
 geo-traits = "0.3"
 geojson = "1"
 # Pin the Arrow 60 mapping for native Iceberg v3 geometry.
-iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "d5b2d854f969cbf9a4cb75e589c5e49a99556915" }
+iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "acf694ccc9ac052175dfef8b63aca3a820f36928" }
 rusqlite = { version = "0.39", features = ["bundled"] }
 serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }
