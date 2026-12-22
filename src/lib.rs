@@ -20,7 +20,7 @@ pub use search::{
     SearchFilter, SearchOptions, SearchRequest, SearchResult, SearchSpatial, search,
     search_with_options,
 };
-pub use writer::{ItemWriter, PostResult, WriterLimits};
+pub use writer::{ItemWriter, PostResult, WriteMode, WriterLimits};
 
 /// A result from an icestac operation.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -49,7 +49,12 @@ See the reader integration tests for [projection, filtering and snapshots](tests
 
 ## Rust Item writes
 
-`ItemWriter::new` binds a native catalog, table identifier and caller-owned private local scratch root. Share one owner per physical table across callers, and exclude independent owners, external writes and maintenance. `post` consumes an owned Arrow record-batch reader, inserts new IDs and fully replaces matching IDs in one snapshot. It returns inserted and replaced counts and the snapshot ID. Each non-null geometry must be well-formed WKB with closed rings and must pass geo's OGC validity check (no self-intersecting rings, no non-finite coordinates); otherwise the post fails with `InvalidValue` before anything is published. Tables must already exist, be unpartitioned and unsorted v3 Item tables, and have no live delete files. Schema evolution and table creation are not provided.
+`ItemWriter::new` binds a native catalog, table identifier and caller-owned private local scratch root. Share one owner per physical table across callers, and exclude independent owners, external writes and maintenance. `post(reader, mode)` consumes an owned Arrow record-batch reader and returns the inserted and replaced counts and the committed snapshot ID. Pass a mode on each call:
+
+- Use `writer.post(reader, WriteMode::Upsert).await?` if IDs might recur. This is the previous `post(reader)` behavior and the default value of `WriteMode`. It inserts new Items and fully replaces matching Items.
+- Use `writer.post(reader, WriteMode::Append).await?` only when you know all IDs are new. It skips the live ID scan and counts every row as inserted. Replaying an append can leave duplicate Items visible to search. A later upsert of a duplicated ID fails with `DuplicateLiveMatch`.
+
+Both modes reject duplicate IDs within a submission, even across batches. Each non-null geometry must be well-formed WKB with closed rings and must pass geo's OGC validity check (no self-intersecting rings, no non-finite coordinates); otherwise the post fails with `InvalidValue` before anything is published. Tables must already exist, be unpartitioned and unsorted v3 Item tables, and have no live delete files. Schema evolution and table creation are not provided.
 
 Keep the Tokio runtime driving I/O until admitted work drains, even after cancelling a post. On a current-thread runtime, the runtime itself must remain polled. Cancellation does not imply rollback: a commit already started continues. There is no automatic retry or owner reset after an unknown outcome; reconcile externally before replacing an uncertain owner. Scratch is temporary, not a recovery log. Remote recovery remains unverified. See [Resource limits and operational prerequisites](#resource-limits-and-operational-prerequisites) for measured local resource use.
 
@@ -59,7 +64,7 @@ Resource use is measured, not guaranteed: `post` is not constant-memory and has 
 
 - Scratch holds the normalized submission and an ID index, so it grows with the submitted rows, not the table: about 1.3 times the Arrow IPC size (1.06 to 1.3 measured) and far above the final Parquet size.
 - Peak RSS stays near 40 to 60 MiB with 512-row batches and 1 MiB row groups. It rises to about 3.5 to 5 times the batch's Arrow size for large batches, and to about 100 MiB or more with the 128 MiB default row groups.
-- Rewrite cost follows the touched files, not the touched rows, and every post scans the ID of every live row.
+- Upsert scans every live ID even when all incoming IDs are new. Replacements rewrite whole files. See [rewrite cost and file count](docs/resource-limits.md#rewrite-cost-and-file-count).
 - Geometry validation costs about 35 ns per vertex, measured in isolation. Simple footprints add little, but polygons with thousands of vertices can dominate post time. See [Geometry validation](docs/resource-limits.md#geometry-validation).
 - Every post reads every manifest of the current snapshot at least twice, and the pinned Iceberg overwrite never merges manifests, so this metadata grows with the number of past posts. This comes from reading the code, not from measurement; see [Manifest reads per post](docs/resource-limits.md#manifest-reads-per-post).
 - `WriterLimits` are early guard rails. Set `max_batch_bytes` from your RSS budget and `max_scratch_bytes` to your scratch budget for one attempt. Neither bounds Parquet buffers, and `max_scratch_bytes` is checked only between batches and after matching.

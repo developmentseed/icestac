@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatchReader;
 use iceberg::{Catalog, TableIdent};
-use icestac::{Error, ItemWriter, Limit, PostResult, Result, WriterLimits};
+use icestac::{Error, ItemWriter, Limit, PostResult, Result, WriteMode, WriterLimits};
 
 async fn post_from_another_crate(
     catalog: Arc<dyn Catalog>,
@@ -12,7 +12,7 @@ async fn post_from_another_crate(
     reader: Box<dyn RecordBatchReader + Send>,
 ) -> Result<PostResult> {
     ItemWriter::new(catalog, table, scratch_root)
-        .post(reader)
+        .post(reader, WriteMode::Upsert)
         .await
 }
 
@@ -55,7 +55,7 @@ fn assert_post_future_is_send<R: RecordBatchReader + Send + 'static>(
     writer: &ItemWriter,
     reader: R,
 ) {
-    assert_send(&writer.post(reader));
+    assert_send(&writer.post(reader, WriteMode::Upsert));
 }
 
 #[test]

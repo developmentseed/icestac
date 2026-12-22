@@ -42,7 +42,7 @@ impl Seeded {
         let seeder = fixture.writer();
         for items in [&[("a", "a.tif"), ("b", "b.tif")][..], &[("c", "c.tif")][..]] {
             let input = reader(std::iter::once(Ok(payload(items))));
-            timeout(WATCHDOG, seeder.post(input))
+            timeout(WATCHDOG, seeder.post(input, WriteMode::Upsert))
                 .await
                 .unwrap()
                 .unwrap();
@@ -250,7 +250,7 @@ async fn caller_drop_inside_an_ipc_write_keeps_scratch_until_the_write_returns()
         ("a", "cancelled.tif"),
         ("d", "cancelled.tif"),
     ]))]);
-    let mut active = Box::pin(writer.post(reader(input)));
+    let mut active = Box::pin(writer.post(reader(input), WriteMode::Upsert));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, writing).await.unwrap().unwrap();
@@ -264,7 +264,7 @@ async fn caller_drop_inside_an_ipc_write_keeps_scratch_until_the_write_returns()
     assert!(!held[&dir.join(JOURNAL)].is_empty());
     seeded.assert_unpublished().await;
 
-    let mut follower = Box::pin(writer.post(seeded.follower(dir.clone())));
+    let mut follower = Box::pin(writer.post(seeded.follower(dir.clone()), WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     drop(active);
     assert!(follower.as_mut().poll(&mut cx).is_pending());
@@ -296,7 +296,7 @@ async fn full_ipc_sink_reports_the_os_error_and_cleans_before_the_follower() {
         }));
     });
     let input = never_pulled([Ok(payload(&[("a", "full.tif"), ("d", "full.tif")]))]);
-    let mut active = Box::pin(writer.post(reader(input)));
+    let mut active = Box::pin(writer.post(reader(input), WriteMode::Upsert));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, closing).await.unwrap().unwrap();
@@ -307,7 +307,7 @@ async fn full_ipc_sink_reports_the_os_error_and_cleans_before_the_follower() {
     assert!(indexed_ids(&dir).is_empty());
     assert!(!files_under(&dir)[&dir.join(SPOOL)].is_empty());
     seeded.assert_unpublished().await;
-    let mut follower = Box::pin(writer.post(seeded.follower(dir.clone())));
+    let mut follower = Box::pin(writer.post(seeded.follower(dir.clone()), WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
     assert!(dir.exists());
@@ -352,7 +352,7 @@ async fn sqlite_page_cap_fails_after_a_partial_spool_and_releases_the_owner() {
     let input = input.inspect(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
     });
-    let mut active = Box::pin(writer.post(reader(input)));
+    let mut active = Box::pin(writer.post(reader(input), WriteMode::Upsert));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, closing).await.unwrap().unwrap();
@@ -364,7 +364,7 @@ async fn sqlite_page_cap_fails_after_a_partial_spool_and_releases_the_owner() {
     assert!(!files_under(&dir)[&dir.join(SPOOL)].is_empty());
     assert_eq!(pulls.load(Ordering::SeqCst), 2);
     seeded.assert_unpublished().await;
-    let mut follower = Box::pin(writer.post(seeded.follower(dir.clone())));
+    let mut follower = Box::pin(writer.post(seeded.follower(dir.clone()), WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     assert_eq!(writer.config.events.loads.load(Ordering::SeqCst), 1);
     assert!(dir.exists());
@@ -415,7 +415,7 @@ async fn worker_panic_before_or_during_commit_keeps_staged_data_and_blocks_follo
             ("a", "lost.tif"),
             ("d", "lost.tif"),
         ]))));
-        let mut active = Box::pin(writer.post(input));
+        let mut active = Box::pin(writer.post(input, WriteMode::Upsert));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(active.as_mut().poll(&mut cx).is_pending());
         timeout(WATCHDOG, reached).await.unwrap();
@@ -431,7 +431,7 @@ async fn worker_panic_before_or_during_commit_keeps_staged_data_and_blocks_follo
                 .iter()
                 .any(|path| path.extension().unwrap() == "parquet")
         );
-        let mut follower = Box::pin(writer.post(untouched_reader()));
+        let mut follower = Box::pin(writer.post(untouched_reader(), WriteMode::Upsert));
         assert!(follower.as_mut().poll(&mut cx).is_pending());
         if drop_waiter {
             drop(active);
@@ -446,7 +446,7 @@ async fn worker_panic_before_or_during_commit_keeps_staged_data_and_blocks_follo
             matches!(timeout(WATCHDOG, follower).await.unwrap(), Err(Error::AttemptBlocked(table)) if table == seeded.fixture.ident)
         );
         assert!(matches!(
-            writer.post(untouched_reader()).await,
+            writer.post(untouched_reader(), WriteMode::Upsert).await,
             Err(Error::AttemptBlocked(_))
         ));
         assert!(matches!(

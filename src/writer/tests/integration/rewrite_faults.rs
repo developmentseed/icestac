@@ -36,7 +36,10 @@ async fn cancelled_at(stage: Stage) {
     };
     let (close_gate, closing, release_close) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
-    let mut cancelled = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&POST))))));
+    let mut cancelled = Box::pin(writer.post(
+        reader(std::iter::once(Ok(payload(&POST)))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, reached).await.unwrap().unwrap();
@@ -63,7 +66,7 @@ async fn cancelled_at(stage: Stage) {
         assert_closed_scratch(&prior);
         assert!(prior_staged.iter().all(|path| !path.exists()));
     });
-    let mut follower = Box::pin(writer.post(follower_reader));
+    let mut follower = Box::pin(writer.post(follower_reader, WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     drop(cancelled);
     assert!(follower.as_mut().poll(&mut cx).is_pending());
@@ -124,7 +127,10 @@ async fn failed_post(tiny_files: bool, arm: impl FnOnce(&faults::Hooks)) -> Fail
     arm(&seed.hooks);
     let error = timeout(
         WATCHDOG,
-        writer.post(reader(std::iter::once(Ok(payload(&POST))))),
+        writer.post(
+            reader(std::iter::once(Ok(payload(&POST)))),
+            WriteMode::Upsert,
+        ),
     )
     .await
     .unwrap()

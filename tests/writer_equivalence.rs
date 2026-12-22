@@ -11,7 +11,7 @@ use common::{
     Fixture, Row, item_id, item_title, items, reader, reader_with_empty_batches, scan_snapshot,
     snapshot_chain,
 };
-use icestac::{ItemWriter, PostResult};
+use icestac::{ItemWriter, PostResult, WriteMode};
 use tokio::time::timeout;
 
 // Three seed submissions, each written as one data file (the default target
@@ -49,11 +49,15 @@ async fn post(writer: &ItemWriter, batch: &RecordBatch, size: usize, empties: bo
     let result = if empties {
         timeout(
             Duration::from_secs(60),
-            writer.post(reader_with_empty_batches(batch, size)),
+            writer.post(reader_with_empty_batches(batch, size), WriteMode::Upsert),
         )
         .await
     } else {
-        timeout(Duration::from_secs(60), writer.post(reader(batch, size))).await
+        timeout(
+            Duration::from_secs(60),
+            writer.post(reader(batch, size), WriteMode::Upsert),
+        )
+        .await
     };
     result.expect("post timed out").expect("post failed")
 }

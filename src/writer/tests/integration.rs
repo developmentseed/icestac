@@ -161,7 +161,10 @@ fn assert_closed_scratch(dir: &Path) {
 async fn post(writer: &ItemWriter, items: &[(&str, &str)]) -> PostResult {
     timeout(
         WATCHDOG,
-        writer.post(reader(std::iter::once(Ok(payload(items))))),
+        writer.post(
+            reader(std::iter::once(Ok(payload(items)))),
+            WriteMode::Upsert,
+        ),
     )
     .await
     .unwrap()
@@ -304,6 +307,41 @@ fn assert_commit(
 }
 
 #[tokio::test]
+async fn append_skips_live_keys_and_leaves_collisions_visible_to_upsert() {
+    let fixture = Fixture::new().await;
+    let table = fixture.create(fixture.creation()).await;
+    let writer = fixture.writer();
+    let first = post(&writer, &[("a", "original.tif")]).await;
+    let hooks = faults::install(table.metadata().location());
+    let (mut scanned, release) = hooks.pause_key_scan();
+    // Let a scan finish even on regression; check which post triggered it below.
+    release.send(()).unwrap();
+    let input = payload(&[("a", "collision.tif"), ("b", "new.tif")]);
+    let appended = writer
+        .post(reader(std::iter::once(Ok(input))), WriteMode::Append)
+        .await
+        .unwrap();
+    let table = reload(&fixture).await;
+    assert_commit(&table, &appended, Some(first.snapshot_id), (2, 0));
+    assert!(matches!(
+        scanned.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let input = payload(&[("a", "replacement.tif")]);
+    let error = writer
+        .post(reader(std::iter::once(Ok(input))), WriteMode::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::DuplicateLiveMatch { .. }));
+    scanned.try_recv().unwrap();
+    assert_eq!(
+        reload(&fixture).await.metadata().current_snapshot_id(),
+        Some(appended.snapshot_id)
+    );
+}
+
+#[tokio::test]
 async fn posts_reopen_with_exact_values_lineage_and_historical_data() {
     let fixture = Fixture::new().await;
     let base = fixture.create(fixture.creation()).await;
@@ -319,7 +357,11 @@ async fn posts_reopen_with_exact_values_lineage_and_historical_data() {
     assert_ne!(first_rows["a"].id, first_rows["b"].id);
     assert!(first_rows.values().all(|row| row.sequence == sequence));
 
-    let second = post(&writer, &[("c", "untouched.tif")]).await;
+    let input = payload(&[("c", "untouched.tif")]);
+    let second = writer
+        .post(reader(std::iter::once(Ok(input))), WriteMode::Append)
+        .await
+        .unwrap();
     drop(writer);
     let table = reload(&fixture).await;
     let sequence = assert_commit(&table, &second, Some(first.snapshot_id), (1, 0));
@@ -406,13 +448,16 @@ async fn overwrite_can_remove_a_file_under_a_historical_unpartitioned_spec() {
     // Two files under the old default in one manifest. A partial rewrite of
     // that manifest has to retain the other file under the old spec.
     let before = writer
-        .post(reader(
-            [
-                Ok(payload(&[("a", "old.tif")])),
-                Ok(payload(&[("b", "kept.tif")])),
-            ]
-            .into_iter(),
-        ))
+        .post(
+            reader(
+                [
+                    Ok(payload(&[("a", "old.tif")])),
+                    Ok(payload(&[("b", "kept.tif")])),
+                ]
+                .into_iter(),
+            ),
+            WriteMode::Upsert,
+        )
         .await
         .unwrap();
     let table = reload(&fixture).await;
@@ -573,7 +618,11 @@ async fn active_partition_sort_and_delete_rejection_precede_any_reader_access() 
         let table = install_metadata(&fixture, &table, metadata).await;
         assert!(table.metadata().default_partition_spec().is_unpartitioned());
         assert!(table.metadata().default_sort_order().is_unsorted());
-        let error = fixture.writer().post(untouched_reader()).await.unwrap_err();
+        let error = fixture
+            .writer()
+            .post(untouched_reader(), WriteMode::Upsert)
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, Error::UnsupportedLayout { reason: actual, .. } if actual == reason),
             "{error}"

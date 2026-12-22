@@ -29,7 +29,7 @@ async fn assert_rejected_cleanly(fixture: &Fixture, writer: &ItemWriter, snapsho
     assert_directory_entries(fixture.scratch.path(), &[]);
     assert!(writer.owner.try_lock().is_ok(), "owner is not ready");
     let follower = reader(std::iter::once(Ok(batch(&["follower"]))));
-    let result = timeout(WATCHDOG, writer.post(follower))
+    let result = timeout(WATCHDOG, writer.post(follower, WriteMode::Upsert))
         .await
         .unwrap()
         .unwrap();
@@ -41,7 +41,7 @@ async fn assert_rejected_cleanly(fixture: &Fixture, writer: &ItemWriter, snapsho
 async fn bytes_at_close(fixture: &Fixture, writer: &ItemWriter, batch: RecordBatch) -> u64 {
     let (gate, closing, release) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(gate);
-    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch)))));
+    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch))), WriteMode::Upsert));
     assert!(
         active
             .as_mut()
@@ -72,7 +72,7 @@ async fn oversized_batch_is_rejected_before_it_is_spooled() {
 
     // An empty batch is never measured, and the reader stops at the violation.
     let input = never_pulled_after([Ok(batch(&[])), Ok(small), Ok(big.clone())]);
-    let error = timeout(WATCHDOG, writer.post(reader(input)))
+    let error = timeout(WATCHDOG, writer.post(reader(input), WriteMode::Upsert))
         .await
         .unwrap()
         .unwrap_err();
@@ -101,20 +101,26 @@ async fn batch_exactly_at_the_limit_passes() {
     let writer = fixture
         .writer()
         .with_limits(WriterLimits::default().with_max_batch_bytes(size));
-    let result = timeout(WATCHDOG, writer.post(reader(std::iter::once(Ok(input)))))
-        .await
-        .unwrap()
-        .unwrap();
+    let result = timeout(
+        WATCHDOG,
+        writer.post(reader(std::iter::once(Ok(input))), WriteMode::Upsert),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!((result.inserted, result.replaced), (20, 0));
 
     let input = items(&ids("over", 20));
     let writer = fixture
         .writer()
         .with_limits(WriterLimits::default().with_max_batch_bytes(size - 1));
-    let error = timeout(WATCHDOG, writer.post(reader(std::iter::once(Ok(input)))))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let error = timeout(
+        WATCHDOG,
+        writer.post(reader(std::iter::once(Ok(input))), WriteMode::Upsert),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert!(matches!(
         error,
         Error::LimitExceeded {
@@ -141,7 +147,7 @@ async fn scratch_limit_stops_spooling_and_cleans_up() {
         Ok(items(&ids("b", 2))),
         Ok(items(&ids("c", 5000))),
     ]);
-    let error = timeout(WATCHDOG, writer.post(reader(input)))
+    let error = timeout(WATCHDOG, writer.post(reader(input), WriteMode::Upsert))
         .await
         .unwrap()
         .unwrap_err();
@@ -173,7 +179,7 @@ async fn scratch_limit_is_checked_after_matching_before_rewrite() {
     let seeder = fixture.writer();
     timeout(
         WATCHDOG,
-        seeder.post(reader(std::iter::once(Ok(items(&ids))))),
+        seeder.post(reader(std::iter::once(Ok(items(&ids)))), WriteMode::Upsert),
     )
     .await
     .unwrap()
@@ -185,7 +191,7 @@ async fn scratch_limit_is_checked_after_matching_before_rewrite() {
         .with_limits(WriterLimits::default().with_max_scratch_bytes(spooled));
     let error = timeout(
         WATCHDOG,
-        writer.post(reader(std::iter::once(Ok(items(&ids))))),
+        writer.post(reader(std::iter::once(Ok(items(&ids)))), WriteMode::Upsert),
     )
     .await
     .unwrap()
@@ -211,7 +217,7 @@ async fn default_limits_are_unlimited() {
     fixture.create(fixture.creation()).await;
     let writer = fixture.writer().with_limits(WriterLimits::default());
     let input = reader(std::iter::once(Ok(items(&ids("free", 5000)))));
-    let result = timeout(WATCHDOG, writer.post(input))
+    let result = timeout(WATCHDOG, writer.post(input, WriteMode::Upsert))
         .await
         .unwrap()
         .unwrap();

@@ -13,7 +13,7 @@ use arrow_array::{BinaryArray, RecordBatch};
 use common::{Fixture, Row, item_id, items, reader, scan_snapshot};
 use futures::TryStreamExt;
 use geo::{Geometry, Point, line_string, polygon};
-use icestac::{Error, ItemWriter, SearchRequest, SearchResult, search};
+use icestac::{Error, ItemWriter, SearchRequest, SearchResult, WriteMode, search};
 use stac::Bbox;
 use stac::api::{Fields, Sortby};
 use wkb::writer::{WriteOptions, write_geometry};
@@ -33,7 +33,10 @@ async fn post(fixture: &Fixture, writer: &ItemWriter, rows: &[(usize, Option<Vec
         rows.iter().map(|(_, g)| g.as_deref()),
     ));
     let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
-    writer.post(reader(&batch, rows.len())).await.unwrap();
+    writer
+        .post(reader(&batch, rows.len()), WriteMode::Upsert)
+        .await
+        .unwrap();
     let mut added: Vec<_> = files(fixture)
         .await
         .into_iter()
@@ -293,7 +296,10 @@ async fn post_rejects_a_self_intersecting_polygon_and_leaves_the_table_unchanged
             .map(Option::as_deref),
     ));
     let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
-    let error = writer.post(reader(&batch, 2)).await.unwrap_err();
+    let error = writer
+        .post(reader(&batch, 2), WriteMode::Upsert)
+        .await
+        .unwrap_err();
     assert!(
         matches!(&error, Error::InvalidValue { field, row: 1, .. } if field == "geometry"),
         "{error:?}"

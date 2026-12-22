@@ -30,8 +30,10 @@ async fn conflict_at_refresh_never_replays_and_deletes_only_known_unpublished_da
     let writer = fixture.writer_with(recorded.clone());
     let (gate, staged, release) = Gate::new();
     *writer.config.events.before_commit.lock().unwrap() = Some(gate);
-    let mut stale =
-        Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[("a", "stale.tif")]))))));
+    let mut stale = Box::pin(writer.post(
+        reader(std::iter::once(Ok(payload(&[("a", "stale.tif")])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(stale.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, staged).await.unwrap().unwrap();
@@ -81,7 +83,10 @@ async fn cancellation_at_final_checkpoint_cleans_staged_paths_before_follower_ad
     *writer.config.events.before_commit.lock().unwrap() = Some(gate);
     let (close_gate, closing, release_close) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
-    let mut cancelled = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["cancelled"]))))));
+    let mut cancelled = Box::pin(writer.post(
+        reader(std::iter::once(Ok(batch(&["cancelled"])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, staged).await.unwrap().unwrap();
@@ -93,7 +98,7 @@ async fn cancellation_at_final_checkpoint_cleans_staged_paths_before_follower_ad
         assert!(files.iter().all(|file| !file.exists()));
         assert!(!spool.exists());
     });
-    let mut follower = Box::pin(writer.post(reader));
+    let mut follower = Box::pin(writer.post(reader, WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     drop(cancelled);
     release.send(()).unwrap();
@@ -129,7 +134,10 @@ async fn dropping_waiter_during_successful_commit_does_not_release_owner_or_dele
     let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
     let writer = fixture.writer_with(recorded.clone());
     let (entered, release) = recorded.pause_next_update();
-    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["first"]))))));
+    let mut active = Box::pin(writer.post(
+        reader(std::iter::once(Ok(batch(&["first"])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, entered).await.unwrap().unwrap();
@@ -139,10 +147,10 @@ async fn dropping_waiter_during_successful_commit_does_not_release_owner_or_dele
     let mut reader = reader(std::iter::once(Ok(batch(&["second"]))));
     reader.on_schema = Box::new(move || assert!(!spool.exists()));
     drop(active);
-    let mut queued = Box::pin(writer.post(untouched_reader()));
+    let mut queued = Box::pin(writer.post(untouched_reader(), WriteMode::Upsert));
     assert!(queued.as_mut().poll(&mut cx).is_pending());
     drop(queued);
-    let mut follower = Box::pin(writer.post(reader));
+    let mut follower = Box::pin(writer.post(reader, WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     assert_eq!(
         recorded.calls(),
@@ -205,13 +213,16 @@ async fn unknown_pre_and_post_apply_preserve_files_and_block_followers_even_with
             UpdateFault::BeforeApply(source)
         });
         let (entered, release) = recorded.pause_next_update();
-        let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["unknown"]))))));
+        let mut active = Box::pin(writer.post(
+            reader(std::iter::once(Ok(batch(&["unknown"])))),
+            WriteMode::Upsert,
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(active.as_mut().poll(&mut cx).is_pending());
         timeout(WATCHDOG, entered).await.unwrap().unwrap();
         let [file]: [PathBuf; 1] = data_paths(&table).try_into().unwrap();
         let bytes = fs::read(&file).unwrap();
-        let mut follower = Box::pin(writer.post(untouched_reader()));
+        let mut follower = Box::pin(writer.post(untouched_reader(), WriteMode::Upsert));
         assert!(follower.as_mut().poll(&mut cx).is_pending());
         if drop_waiter {
             drop(active);
@@ -227,7 +238,7 @@ async fn unknown_pre_and_post_apply_preserve_files_and_block_followers_even_with
             matches!(timeout(WATCHDOG, follower).await.unwrap(), Err(Error::AttemptBlocked(table)) if table == fixture.ident)
         );
         assert!(matches!(
-            writer.post(untouched_reader()).await,
+            writer.post(untouched_reader(), WriteMode::Upsert).await,
             Err(Error::AttemptBlocked(_))
         ));
         {
@@ -270,7 +281,10 @@ async fn scratch_cleanup_failure_does_not_turn_publication_into_failure() {
     let writer = fixture.writer();
     let (gate, closing, release) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(gate);
-    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["published"]))))));
+    let mut active = Box::pin(writer.post(
+        reader(std::iter::once(Ok(batch(&["published"])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(active.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, closing).await.unwrap().unwrap();
@@ -302,7 +316,10 @@ async fn unwind_during_forwarded_update_preserves_data_and_closes_scratch() {
     let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
     let writer = fixture.writer_with(recorded.clone());
     let (entered, release) = recorded.pause_next_update();
-    let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(batch(&["panic"]))))));
+    let mut active = Box::pin(writer.post(
+        reader(std::iter::once(Ok(batch(&["panic"])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(active.as_mut().poll(&mut cx), Poll::Pending));
     timeout(WATCHDOG, entered).await.unwrap().unwrap();
@@ -314,7 +331,7 @@ async fn unwind_during_forwarded_update_preserves_data_and_closes_scratch() {
         Err(Error::AttemptWorkerLost(_))
     ));
     assert!(matches!(
-        writer.post(untouched_reader()).await,
+        writer.post(untouched_reader(), WriteMode::Upsert).await,
         Err(Error::AttemptBlocked(_))
     ));
     assert_eq!(fs::read(file).unwrap(), bytes);
@@ -365,10 +382,13 @@ async fn definite_conflict_deletes_staged_data_and_scratch_before_the_follower_i
     *writer.config.events.before_commit.lock().unwrap() = Some(gate);
     let (close_gate, closing, release_close) = Gate::new();
     *writer.config.events.before_close.lock().unwrap() = Some(close_gate);
-    let mut stale = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[
-        ("a", "stale.tif"),
-        ("d", "stale.tif"),
-    ]))))));
+    let mut stale = Box::pin(writer.post(
+        reader(std::iter::once(Ok(payload(&[
+            ("a", "stale.tif"),
+            ("d", "stale.tif"),
+        ])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(stale.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, staged).await.unwrap().unwrap();
@@ -393,7 +413,7 @@ async fn definite_conflict_deletes_staged_data_and_scratch_before_the_follower_i
         assert!(kept.iter().all(|path| !path.exists()));
         assert_eq!(files_under(&root_at_admission), files);
     });
-    let mut follower = Box::pin(writer.post(input));
+    let mut follower = Box::pin(writer.post(input, WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     release.send(()).unwrap();
     timeout(WATCHDOG, closing).await.unwrap().unwrap();
@@ -460,13 +480,16 @@ async fn data_deletion_failure_keeps_the_outcome_and_removes_only_known_unpublis
         fixture.create(creation).await;
         let seed_owner = fixture.writer();
         seed_owner
-            .post(reader(
-                [
-                    Ok(payload(&[("a", "a0.tif")])),
-                    Ok(payload(&[("b", "b0.tif")])),
-                ]
-                .into_iter(),
-            ))
+            .post(
+                reader(
+                    [
+                        Ok(payload(&[("a", "a0.tif")])),
+                        Ok(payload(&[("b", "b0.tif")])),
+                    ]
+                    .into_iter(),
+                ),
+                WriteMode::Upsert,
+            )
             .await
             .unwrap();
         let base = reload(&fixture).await;
@@ -483,7 +506,7 @@ async fn data_deletion_failure_keeps_the_outcome_and_removes_only_known_unpublis
             Ok(payload(&[("b", "stale-b.tif")])),
             Ok(payload(&[("d", "stale-d.tif")])),
         ];
-        let mut stale = Box::pin(writer.post(reader(batches.into_iter())));
+        let mut stale = Box::pin(writer.post(reader(batches.into_iter()), WriteMode::Upsert));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(stale.as_mut().poll(&mut cx).is_pending());
         timeout(WATCHDOG, staged).await.unwrap().unwrap();
@@ -592,7 +615,7 @@ async fn scratch_cleanup_failure_keeps_the_original_outcome_and_owner_state() {
                 vec![Ok(payload(&[("a", "a1.tif"), ("d", "d1.tif")]))]
             }
         };
-        let mut active = Box::pin(writer.post(reader(batches.into_iter())));
+        let mut active = Box::pin(writer.post(reader(batches.into_iter()), WriteMode::Upsert));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(active.as_mut().poll(&mut cx).is_pending());
         timeout(WATCHDOG, closing).await.unwrap().unwrap();
@@ -659,7 +682,7 @@ async fn scratch_cleanup_failure_keeps_the_original_outcome_and_owner_state() {
                     OwnerState::CommitUnknown(_)
                 ));
                 assert!(matches!(
-                    writer.post(untouched_reader()).await,
+                    writer.post(untouched_reader(), WriteMode::Upsert).await,
                     Err(Error::AttemptBlocked(_))
                 ));
                 // The commit already ran when teardown started, so a published
@@ -703,10 +726,13 @@ async fn unknown_outcome_on_a_populated_table_preserves_every_file_and_the_evide
             UpdateFault::BeforeApply(source)
         });
         let (entered, release) = recorded.pause_next_update();
-        let mut active = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[
-            ("a", "a1.tif"),
-            ("d", "d1.tif"),
-        ]))))));
+        let mut active = Box::pin(writer.post(
+            reader(std::iter::once(Ok(payload(&[
+                ("a", "a1.tif"),
+                ("d", "d1.tif"),
+            ])))),
+            WriteMode::Upsert,
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(active.as_mut().poll(&mut cx).is_pending());
         timeout(WATCHDOG, entered).await.unwrap().unwrap();
@@ -715,7 +741,7 @@ async fn unknown_outcome_on_a_populated_table_preserves_every_file_and_the_evide
         let staged = staged_files(&root, &seeded);
         // Rewrite output: one file with the replacement, the survivor and the insert.
         assert!(!staged.is_empty());
-        let mut follower = Box::pin(writer.post(untouched_reader()));
+        let mut follower = Box::pin(writer.post(untouched_reader(), WriteMode::Upsert));
         assert!(follower.as_mut().poll(&mut cx).is_pending());
         if drop_waiter {
             drop(active);
@@ -821,10 +847,13 @@ async fn dropped_waiter_in_a_successful_commit_leaves_exact_history_for_a_replac
     let recorded = Arc::new(RecordingCatalog::new(fixture.catalog.clone()));
     let writer = fixture.writer_with(recorded.clone());
     let (entered, release) = recorded.pause_next_update();
-    let mut first = Box::pin(writer.post(reader(std::iter::once(Ok(payload(&[
-        ("a", "a1.tif"),
-        ("d", "d1.tif"),
-    ]))))));
+    let mut first = Box::pin(writer.post(
+        reader(std::iter::once(Ok(payload(&[
+            ("a", "a1.tif"),
+            ("d", "d1.tif"),
+        ])))),
+        WriteMode::Upsert,
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     timeout(WATCHDOG, entered).await.unwrap().unwrap();
@@ -842,7 +871,7 @@ async fn dropped_waiter_in_a_successful_commit_leaves_exact_history_for_a_replac
         }
         assert_eq!(now.len(), at_admission.len() + 1);
     });
-    let mut follower = Box::pin(writer.post(input));
+    let mut follower = Box::pin(writer.post(input, WriteMode::Upsert));
     assert!(follower.as_mut().poll(&mut cx).is_pending());
     drop(first);
     assert!(follower.as_mut().poll(&mut cx).is_pending());

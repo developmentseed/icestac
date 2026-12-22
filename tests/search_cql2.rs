@@ -16,7 +16,7 @@ use arrow_schema::{Field, Schema};
 use common::{Fixture, items, reader};
 use futures::TryStreamExt;
 use iceberg::table::Table;
-use icestac::{Error, SearchFilter, SearchRequest, search};
+use icestac::{Error, SearchFilter, SearchRequest, WriteMode, search};
 
 /// Five Items with nulls spread across the scalar columns.
 ///
@@ -31,7 +31,11 @@ use icestac::{Error, SearchFilter, SearchRequest, search};
 /// `datetime` comes from the shared fixture: 22:13:20Z plus n minutes on
 /// 2023-11-14, null for Item 0.
 async fn table(fixture: &Fixture) -> Table {
-    fixture.writer().post(reader(&batch(), 5)).await.unwrap();
+    fixture
+        .writer()
+        .post(reader(&batch(), 5), WriteMode::Upsert)
+        .await
+        .unwrap();
     fixture.table().await
 }
 

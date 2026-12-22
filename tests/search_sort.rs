@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use common::{Fixture, item_id, items, reader};
 use futures::TryStreamExt;
-use icestac::{Error, SearchOptions, SearchRequest, SearchResult, search_with_options};
+use icestac::{Error, SearchOptions, SearchRequest, SearchResult, WriteMode, search_with_options};
 use stac::api::{Fields, Sortby};
 
 async fn ids(result: &mut SearchResult) -> Vec<String> {
@@ -31,11 +31,11 @@ async fn order_spans_files_and_batches_with_ties_broken_by_id() {
     let writer = fixture.writer();
     // Interleave numbers across two files so no single file is already in order.
     writer
-        .post(reader(&items((0..20).step_by(2), 1), 3))
+        .post(reader(&items((0..20).step_by(2), 1), 3), WriteMode::Upsert)
         .await
         .unwrap();
     writer
-        .post(reader(&items((1..20).step_by(2), 2), 3))
+        .post(reader(&items((1..20).step_by(2), 2), 3), WriteMode::Upsert)
         .await
         .unwrap();
     let table = fixture.table().await;
@@ -88,7 +88,7 @@ async fn small_pools_spill_to_identical_results_and_respect_the_quota() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
-        .post(reader(&items(0..4000, 1), 512))
+        .post(reader(&items(0..4000, 1), 512), WriteMode::Upsert)
         .await
         .unwrap();
     let table = fixture.table().await;
@@ -140,7 +140,7 @@ async fn dropping_one_search_leaves_a_concurrent_search_intact() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
-        .post(reader(&items(0..3000, 1), 512))
+        .post(reader(&items(0..3000, 1), 512), WriteMode::Upsert)
         .await
         .unwrap();
     let table = fixture.table().await;

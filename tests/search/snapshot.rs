@@ -12,7 +12,7 @@ use iceberg::spec::{
     Operation, Snapshot, Struct, Summary,
 };
 use iceberg::table::Table;
-use icestac::{SearchRequest, search};
+use icestac::{SearchRequest, WriteMode, search};
 use parquet::arrow::ArrowWriter;
 use stac::Bbox;
 use stac::api::Fields;
@@ -24,7 +24,7 @@ async fn native_deletes_apply_even_with_a_hidden_key_and_spatial_selection() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
-        .post(reader(&items([1, 2], 1), 2))
+        .post(reader(&items([1, 2], 1), 2), WriteMode::Upsert)
         .await
         .unwrap();
     let table = fixture.table().await;

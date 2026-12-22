@@ -31,7 +31,7 @@ use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{ErrorKind, TableIdent};
 use uuid::Uuid;
 
-use super::WriterLimits;
+use super::{WriteMode, WriterLimits};
 use crate::scratch::Scratch;
 use crate::{Error, Result};
 
@@ -187,11 +187,12 @@ impl RewriteBase<'_> {
     pub(super) async fn stage(
         &self,
         scratch: &mut Scratch,
+        mode: WriteMode,
         limits: WriterLimits,
         check: &dyn Fn() -> Result<()>,
     ) -> Staging {
         let paths = Arc::new(Mutex::new(Vec::new()));
-        let outcome = self.stage_files(scratch, limits, check, &paths).await;
+        let outcome = self.stage_files(scratch, mode, limits, check, &paths).await;
         let paths = Arc::try_unwrap(paths)
             .expect("staging writer released path tracker")
             .into_inner()
@@ -211,6 +212,7 @@ impl RewriteBase<'_> {
     async fn stage_files(
         &self,
         scratch: &mut Scratch,
+        mode: WriteMode,
         limits: WriterLimits,
         check: &dyn Fn() -> Result<()>,
         paths: &Arc<Mutex<Vec<String>>>,
@@ -222,7 +224,9 @@ impl RewriteBase<'_> {
         let submitted = scratch.submitted()?;
         let mut replaced = 0_u64;
         let mut removals = Vec::new();
-        if let Some(snapshot) = table.metadata().current_snapshot() {
+        if mode == WriteMode::Upsert
+            && let Some(snapshot) = table.metadata().current_snapshot()
+        {
             // A scan without explicit time travel uses the current schema of
             // this immutable Table, not the historical snapshot's write schema.
             let scan = table

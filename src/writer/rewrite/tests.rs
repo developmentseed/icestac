@@ -325,7 +325,12 @@ async fn snapshotless_stages_only_inherits_and_uses_new_names_each_attempt() {
     for _ in 0..2 {
         let mut spool = fx.spool(&[&[("a", "first")], &[("b", "second")]]);
         let staged = base
-            .stage(&mut spool, WriterLimits::default(), &no_cancel)
+            .stage(
+                &mut spool,
+                WriteMode::Upsert,
+                WriterLimits::default(),
+                &no_cancel,
+            )
             .await;
         let output = staged.outcome.unwrap();
         assert_eq!((output.inserted, output.replaced), (2, 0));
@@ -399,7 +404,12 @@ async fn mixed_rewrite_removes_exact_files_and_preserves_survivor_payload_and_li
         .unwrap();
     let mut spool = fx.spool(&[&[("a", "new"), ("d", "new too")], &[("e", "insert")]]);
     let staged = base
-        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .stage(
+            &mut spool,
+            WriteMode::Upsert,
+            WriterLimits::default(),
+            &no_cancel,
+        )
         .await;
     let output = staged.outcome.unwrap();
     assert_eq!((output.inserted, output.replaced), (1, 2));
@@ -461,7 +471,12 @@ async fn populated_insert_only_does_not_remove_and_all_replaced_emits_only_repla
     ] {
         let mut spool = fx.spool(&[input]);
         let output = base
-            .stage(&mut spool, WriterLimits::default(), &no_cancel)
+            .stage(
+                &mut spool,
+                WriteMode::Upsert,
+                WriterLimits::default(),
+                &no_cancel,
+            )
             .await
             .outcome
             .unwrap();
@@ -483,7 +498,12 @@ async fn identical_live_ids_in_different_files_fail_before_staging() {
         .unwrap();
     let mut spool = fx.spool(&[&[("new", "not matched"), ("a", "replacement")]]);
     let staged = base
-        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .stage(
+            &mut spool,
+            WriteMode::Upsert,
+            WriterLimits::default(),
+            &no_cancel,
+        )
         .await;
     assert!(matches!(
         staged.outcome,
@@ -513,7 +533,12 @@ async fn live_match_without_row_id_fails_closed() {
         .unwrap();
     let mut spool = fx.spool(&[&[("a", "replacement")]]);
     let staged = base
-        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .stage(
+            &mut spool,
+            WriteMode::Upsert,
+            WriterLimits::default(),
+            &no_cancel,
+        )
         .await;
     assert!(matches!(
         staged.outcome,
@@ -544,7 +569,12 @@ async fn cancellation_after_rollover_returns_all_paths_and_closes_the_writer() {
     };
     let mut spool = fx.spool(&[&[("a", "first")], &[("b", "second")], &[("c", "third")]]);
     let staged = base
-        .stage(&mut spool, WriterLimits::default(), &check)
+        .stage(
+            &mut spool,
+            WriteMode::Upsert,
+            WriterLimits::default(),
+            &check,
+        )
         .await;
     assert!(cancelled.get());
     assert!(matches!(staged.outcome, Err(Error::AttemptCancelled)));
@@ -575,7 +605,12 @@ async fn late_replay_error_returns_the_partial_output_path_without_publication()
     ipc.finish().unwrap();
     drop(ipc);
     let staged = base
-        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .stage(
+            &mut spool,
+            WriteMode::Upsert,
+            WriterLimits::default(),
+            &no_cancel,
+        )
         .await;
     assert!(matches!(
         staged.outcome,
@@ -625,7 +660,12 @@ async fn staging_uses_the_nonzero_default_spec_with_void_fields() {
         .unwrap();
     let mut spool = fx.spool(&[&[("a", "first")]]);
     let staged = base
-        .stage(&mut spool, WriterLimits::default(), &no_cancel)
+        .stage(
+            &mut spool,
+            WriteMode::Upsert,
+            WriterLimits::default(),
+            &no_cancel,
+        )
         .await
         .outcome
         .unwrap();

@@ -62,7 +62,7 @@ use iceberg::metadata_columns::{
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use icestac::{Error, ItemWriter, Limit, PostResult, WriterLimits};
+use icestac::{Error, ItemWriter, Limit, PostResult, WriteMode, WriterLimits};
 
 const TARGET_FILE_SIZE: &str = "write.target-file-size-bytes";
 const ROW_GROUP_SIZE: &str = "write.parquet.row-group-size-bytes";
@@ -709,7 +709,11 @@ impl Harness {
         let hwm_reset = env_usize("SCALE_RESET_HWM", 0) != 0 && reset_peak_rss();
         let rss_before = status_kib("VmRSS:");
         let started = Instant::now();
-        let result = self.writer.post(input).await.expect("post failed");
+        let result = self
+            .writer
+            .post(input, WriteMode::Upsert)
+            .await
+            .expect("post failed");
         let elapsed = started.elapsed();
         let hwm = status_kib("VmHWM:");
         let rss = status_kib("VmRSS:");
@@ -1082,7 +1086,7 @@ async fn scratch_limit_at_scale() {
     let started = Instant::now();
     let error = limited
         .writer
-        .post(big())
+        .post(big(), WriteMode::Upsert)
         .await
         .expect_err("the limit must apply");
     let (observed, reported) = match &error {

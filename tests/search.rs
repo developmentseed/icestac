@@ -14,7 +14,9 @@ use futures::TryStreamExt;
 use geo::{Geometry, polygon};
 use iceberg::spec::{PrimitiveType, Type};
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-use icestac::{Error, SearchFilter, SearchOptions, SearchRequest, search, search_with_options};
+use icestac::{
+    Error, SearchFilter, SearchOptions, SearchRequest, WriteMode, search, search_with_options,
+};
 use stac::Bbox;
 use stac::api::{Fields, Sortby};
 use wkb::writer::{WriteOptions, write_geometry};
@@ -24,9 +26,15 @@ async fn owned_stream_matches_native_snapshot_after_another_post() {
     let fixture = Fixture::new().await;
     let writer = fixture.writer();
     let empty = fixture.table().await;
-    writer.post(reader(&items(0..9, 1), 3)).await.unwrap();
+    writer
+        .post(reader(&items(0..9, 1), 3), WriteMode::Upsert)
+        .await
+        .unwrap();
     let stale = fixture.table().await;
-    writer.post(reader(&items(5..12, 2), 3)).await.unwrap();
+    writer
+        .post(reader(&items(5..12, 2), 3), WriteMode::Upsert)
+        .await
+        .unwrap();
 
     let mut before = search(&empty, SearchRequest::new()).await.unwrap();
     assert_eq!(before.snapshot_id, None);
@@ -57,7 +65,10 @@ async fn combined_search_orders_before_limit_and_hides_inputs() {
     let fixture = Fixture::new().await;
     let writer = fixture.writer();
     for numbers in [[6, 4, 2, 0], [7, 5, 3, 1]] {
-        writer.post(reader(&items(numbers, 1), 2)).await.unwrap();
+        writer
+            .post(reader(&items(numbers, 1), 2), WriteMode::Upsert)
+            .await
+            .unwrap();
     }
     for filter in [
         SearchFilter::text("revision IN (1, 2) AND title LIKE 'Item %'"),
@@ -107,7 +118,7 @@ async fn hidden_native_predicates_and_cql_timestamps_agree_at_boundaries() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
-        .post(reader(&items(0..5, 1), 3))
+        .post(reader(&items(0..5, 1), 3), WriteMode::Upsert)
         .await
         .unwrap();
     let table = fixture.table().await;
@@ -147,7 +158,11 @@ async fn exact_intersection_excludes_points_inside_polygon_holes() {
     columns[base.schema().index_of("geometry").unwrap()] =
         Arc::new(BinaryArray::from_iter_values([bytes]));
     let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
-    fixture.writer().post(reader(&batch, 1)).await.unwrap();
+    fixture
+        .writer()
+        .post(reader(&batch, 1), WriteMode::Upsert)
+        .await
+        .unwrap();
     let request = SearchRequest::new()
         .intersects(stac::Geometry::new_point([3., 3.]))
         .sortby(vec![Sortby::asc("id")]);
@@ -165,7 +180,7 @@ async fn schema_change_without_a_snapshot_uses_current_columns() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
-        .post(reader(&items([1], 1), 1))
+        .post(reader(&items([1], 1), 1), WriteMode::Upsert)
         .await
         .unwrap();
     let original = fixture.table().await;
@@ -219,7 +234,11 @@ async fn temporal_endpoints_override_instants_independently_and_dots_are_literal
     columns.push(Arc::new(scores));
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
     let fixture = Fixture::with_schema(batch.schema_ref(), None, Default::default()).await;
-    fixture.writer().post(reader(&batch, 3)).await.unwrap();
+    fixture
+        .writer()
+        .post(reader(&batch, 3), WriteMode::Upsert)
+        .await
+        .unwrap();
     for (time, expected) in [
         ("2023-11-14T22:13:20Z", vec![2]),
         ("2023-11-14T22:13:20Z/..", vec![1, 2, 3]),
@@ -259,7 +278,7 @@ async fn validation_and_empty_shortcuts_do_not_read_manifests() {
     let fixture = Fixture::new().await;
     fixture
         .writer()
-        .post(reader(&items([1], 1), 1))
+        .post(reader(&items([1], 1), 1), WriteMode::Upsert)
         .await
         .unwrap();
     let table = fixture.table().await;

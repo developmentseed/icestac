@@ -41,9 +41,13 @@ Max RSS is the figure from `/usr/bin/time -v` with the verification scans off, s
 
 ## Rewrite cost and file count
 
+`WriteMode::Upsert` reads `id`, `_file` and `_row_id` for every live row and checks each ID against the submission's temporary SQLite index. Even a single new Item costs a full key scan. For example, posting ten batches of 1,000 new Items to a table with 1 million rows checks 10,045,000 live IDs in total. Posting the same Items in one call checks 1 million, at the cost of more scratch space.
+
+`WriteMode::Append` skips that scan and leaves existing data files alone. Both modes still validate, spool, index and replay the submission and pay the [manifest read cost](#manifest-reads-per-post). The measurements here are for upsert.
+
 Replacing a row rewrites every data file that holds a matching ID. The cost in bytes follows the touched files, not the touched rows. In the many-file runs, each of 128 files held 4,096 short ID rows, and every other file was touched. Replacing 64 rows (one per touched file) and 131,072 rows (half of the rows in every touched file) both removed 64 files (104.3 MiB) and staged 7 files (104.7 MiB). A follow-up post that replaced one row removed one 8.6 to 15.8 MiB file and staged one or two, so the rolling target also bounds how much a small update rewrites.
 
-Every post also scans the ID of every live row, and per-row work (spool, index, replay) scales with the submitted rows. These are whole-post times; the verification scans are not timed:
+These are whole-post times, not isolated ID check timings. They exclude verification scans:
 
 | Layout | Replaced rows | Files removed | Post time |
 | --- | --- | --- | --- |

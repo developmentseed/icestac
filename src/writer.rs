@@ -18,6 +18,18 @@ use crate::{Error, Limit, Result};
 mod guard;
 mod rewrite;
 
+/// How [`ItemWriter::post`] handles IDs already in the table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteMode {
+    /// Scan all live IDs and fully replace matching Items, preserving row IDs.
+    #[default]
+    Upsert,
+    /// Insert every submitted Item without checking live IDs. The caller must
+    /// guarantee they are new. A collision leaves duplicate Items in the table
+    /// and a later upsert of that ID fails.
+    Append,
+}
+
 /// Counts and snapshot ID for a successfully committed post.
 ///
 /// This type is `#[non_exhaustive]`: callers read its fields but cannot
@@ -190,11 +202,12 @@ impl ItemWriter {
         self
     }
 
-    /// Insert new Items and fully replace matching IDs in one snapshot.
+    /// Publish Items in one snapshot. Pass [`WriteMode::Upsert`] unless you
+    /// know all IDs are new. [`WriteMode::Append`] counts every row as inserted.
     ///
     /// The reader must own its input and declare a schema compatible with the
     /// existing table. The whole table name is the expected Collection ID.
-    /// Empty submissions, duplicate IDs and invalid rows are rejected,
+    /// Empty submissions, duplicate IDs within the submission and invalid rows are rejected,
     /// including geometry that is malformed WKB or fails OGC validity. A
     /// repeated post can create another snapshot; there is no automatic retry.
     ///
@@ -214,7 +227,11 @@ impl ItemWriter {
     /// fail with [`Error::AttemptBlocked`] without touching the catalog or the
     /// reader. A scratch cleanup failure alone does not change the outcome of
     /// a published post.
-    pub async fn post(&self, input: impl RecordBatchReader + Send + 'static) -> Result<PostResult> {
+    pub async fn post(
+        &self,
+        input: impl RecordBatchReader + Send + 'static,
+        mode: WriteMode,
+    ) -> Result<PostResult> {
         let owner = Arc::clone(&self.owner).lock_owned().await;
         match &*owner {
             OwnerState::Ready => {}
@@ -236,7 +253,7 @@ impl ItemWriter {
                 // A Tokio mutex doesn't poison on unwind. Never mark the
                 // owner ready until the attempt and its teardown have stopped.
                 *owner = OwnerState::Blocked;
-                let result = runtime.block_on(config.run(input, limits, &reply));
+                let result = runtime.block_on(config.run(input, mode, limits, &reply));
                 *owner = match &result {
                     Err(Error::CommitUnknown { source, .. }) => {
                         OwnerState::CommitUnknown(Arc::clone(source))
@@ -257,6 +274,7 @@ impl AttemptConfig {
     async fn run(
         &self,
         mut input: impl RecordBatchReader,
+        mode: WriteMode,
         limits: WriterLimits,
         reply: &oneshot::Sender<Result<PostResult>>,
     ) -> Result<PostResult> {
@@ -340,8 +358,9 @@ impl AttemptConfig {
             limits.check_scratch(&scratch)?;
             // The key scan grows the index, so staging checks the limit once
             // more after matching and before any rewrite output.
-            let rewrite::Staging { outcome, paths } =
-                base.stage(&mut scratch, limits, &check_cancelled).await;
+            let rewrite::Staging { outcome, paths } = base
+                .stage(&mut scratch, mode, limits, &check_cancelled)
+                .await;
             let paths = staged.insert(paths);
             let result = match outcome {
                 Err(error) => Err(error),
