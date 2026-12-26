@@ -2,6 +2,8 @@
 
 icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas, posts Items and searches existing tables.
 
+See [Where icestac uses iceberg-rust and DataFusion](docs/iceberg-rust-integration.md) for the search and write paths and the patches we carry in the Iceberg fork.
+
 ## Rust schema conversion
 
 `icestac::item_schema(&arrow_schema::Schema)` returns an Iceberg schema without reading rows or accessing a catalog. Use a native Iceberg catalog to create a table.

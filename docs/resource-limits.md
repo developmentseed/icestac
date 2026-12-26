@@ -61,6 +61,12 @@ These are whole-post times, not isolated ID check timings. They exclude verifica
 
 The key scan and the commit cannot be timed separately through the public API. Sparse post time grew 2.9 times and then 4.6 times for each fourfold increase in files. Dense time per replaced row rose from 0.14 ms to 0.24 ms as submissions grew from 8,192 to 131,072 rows. At 131,072 replaced rows, a fourfold change in file count did not change the time beyond run-to-run noise. Repeating a case changed its time by up to 15%. Seeding 524,288 rows took 15.9 s as 128 files and 30.5 s as 512 files. Without verification, the 128-file runs peaked at 43.7 MiB (sparse) and 48.8 MiB (dense) of RSS. System CPU time was well above user CPU time in the dense runs (22 s against 8 s), and it was not attributed to a cause.
 
+### Choosing Item IDs
+
+If you control a new ID scheme and expect to group files by a stable partition key, consider putting that key first. For example, `53MPR_S2B_…` keeps IDs for tile `53MPR` together in lexical order across satellites. With `S2B_53MPR_…`, a file containing both S2B and S2C observations can span many unrelated tiles in ID order.
+
+A reader checking file minimum and maximum IDs can skip more files when their ranges overlap little and updates target only a few ranges. **This does not speed up icestac upserts today.** The writer only supports unpartitioned tables and still scans every live ID. Keep existing canonical IDs: changing a prefix makes the Item look new.
+
 ## Choosing WriterLimits
 
 `WriterLimits` are early guard rails, not enforcement. See `ItemWriter::with_limits`.
@@ -86,7 +92,7 @@ That is roughly 35 ns per vertex. For comparison, the 300,000-row case above tak
 
 ## Costs found by reading the code
 
-The two limits below come from reading the icestac source and the pinned iceberg-rust revision (`acf694cc`). They have not been measured, and no figures are given for them.
+The two limits below come from reading the icestac source and the iceberg-rust revision reviewed at the time (`acf694cc`). They have not been measured, and no figures are given for them.
 
 ### Manifest reads per post
 
