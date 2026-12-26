@@ -1,6 +1,6 @@
 # icestac
 
-icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas, posts Items and searches existing tables.
+icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas, posts Items and searches existing tables. It also keeps STAC Catalogs and Collections as rows of one Iceberg table.
 
 See [Where icestac uses iceberg-rust and DataFusion](docs/iceberg-rust-integration.md) for the search and write paths and the patches we carry in the Iceberg fork.
 
@@ -59,6 +59,39 @@ See the reader integration tests for [projection, filtering and snapshots](tests
 Both modes reject duplicate IDs within a submission, even across batches. Each non-null geometry must be well-formed WKB with closed rings and must pass geo's OGC validity check (no self-intersecting rings, no non-finite coordinates); otherwise the post fails with `InvalidValue` before anything is published. Tables must already exist, be unpartitioned and unsorted v3 Item tables, and have no live delete files. Schema evolution and table creation are not provided.
 
 Keep the Tokio runtime driving I/O until admitted work drains, even after cancelling a post. On a current-thread runtime, the runtime itself must remain polled. Cancellation does not imply rollback: a commit already started continues. There is no automatic retry or owner reset after an unknown outcome; reconcile externally before replacing an uncertain owner. Scratch is temporary, not a recovery log. Remote recovery remains unverified. See [Resource limits and operational prerequisites](#resource-limits-and-operational-prerequisites) for measured local resource use.
+
+## Rust Catalogs and Collections
+
+`StacCatalog` stores Catalogs and Collections together in one Iceberg v3 table, one row per record, using the 18 columns from the [STAC GeoParquet collections and catalogs draft](https://github.com/radiantearth/stac-geoparquet-spec/blob/75a87cdece1d38a8d946900d47ce986ec3680f50/stac-geoparquet-spec.md#collections-and-catalogs). A STAC Catalog is a row, not an Iceberg namespace. You supply the Iceberg catalog and choose the table name.
+
+```rust
+use std::sync::Arc;
+
+use iceberg::{Catalog as IcebergCatalog, NamespaceIdent, TableIdent};
+use icestac::StacCatalog;
+use stac::{Catalog, Collection};
+
+async fn setup(iceberg: Arc<dyn IcebergCatalog>) -> icestac::Result<()> {
+    let table = TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into());
+    let stac = StacCatalog::new(iceberg, table);
+    // Creates the namespace and table, then writes the root Catalog.
+    stac.init(Catalog::new("root", "Everything we host")).await?;
+    stac.create_catalog(Catalog::new("optical", "Optical sensors"), &[]).await?;
+    stac.create_collection(Collection::new("sentinel-2-l2a", "Surface reflectance"), &["optical"])
+        .await?;
+    assert_eq!(stac.list().await?.len(), 3);
+    Ok(())
+}
+```
+
+- Catalogs and Collections share one ID space. `get` and `list` return `stac::Value`.
+- The hierarchy lives only in `links`. icestac writes `self`, `root`, `parent` and `child` links as `#id=<percent-encoded id>` fragments that refer to rows of the same table, and adds both sides of a relationship in one commit. Submit records without those four relations; a record that carries one is rejected, even with an external href. Other links are stored as submitted.
+- An empty `parents` list places the record under the root. Several parents give one row with several placements.
+- A Collection's `extent` is stored unchanged. The `bbox`, `geometry`, `start_datetime` and `end_datetime` columns are query aids derived from the first bounding box and first interval only. `geometry` is null when that box crosses the antimeridian or has no area.
+- Records pass through the `stac` models, so a read returns what `stac` would serialize, not the original bytes. An empty `stac_extensions`, `assets` or `item_assets` comes back absent, and extent timestamps come back in UTC.
+- Every mutation rewrites the whole table in one commit against the snapshot it read. This suits thousands of records, not millions. A concurrent change fails the commit with `CommitConflict`. After `CommitUnknown`, reload before retrying.
+
+There is no update, delete or reparent yet, and Collections are not linked to Item tables: `ItemWriter` still takes the Collection ID from the table name. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs).
 
 ## Resource limits and operational prerequisites
 
