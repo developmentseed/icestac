@@ -23,6 +23,8 @@ geojson = "1"
 # Pin hrodmn/iceberg-rust icestac/main: Apache main plus overwrite, file rewrite,
 # unshredded VARIANT writes (apache/iceberg-rust#3699) and SQLx 0.9.
 iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f627e3d4f79eb6c3ec62632650bd2c827e8b0464" }
+parquet-variant-compute = "60.2"
+percent-encoding = "2"
 # Matches the libsqlite3-sys 0.40 that the fork's SQL catalog (SQLx 0.9.1) links, so an
 # application using both gets one SQLite library.
 rusqlite = { version = "=0.43.0", features = ["bundled"] }

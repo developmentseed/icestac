@@ -36,7 +36,7 @@ impl Display for Limit {
     }
 }
 
-/// Errors from an Iceberg Item operation.
+/// Errors from an icestac operation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -77,6 +77,51 @@ pub enum Error {
         /// The checked conversion error.
         #[source]
         source: std::num::TryFromIntError,
+    },
+
+    /// A submitted Catalog or Collection failed a check on that record alone.
+    #[error("invalid STAC record `{id}`: {reason}")]
+    InvalidRecord {
+        /// ID of the submitted record, which may be empty.
+        id: String,
+        /// The rule that the record violated.
+        reason: &'static str,
+    },
+
+    /// A Catalog or Collection with this ID already exists.
+    #[error("a Catalog or Collection with ID `{0}` already exists")]
+    DuplicateRecordId(String),
+
+    /// A requested parent is not in the STAC catalog.
+    #[error("parent `{parent}` of `{id}` was not found")]
+    ParentNotFound {
+        /// ID of the record being placed.
+        id: String,
+        /// ID of the missing parent.
+        parent: String,
+    },
+
+    /// The table already holds records, so it cannot be initialized again.
+    #[error("STAC catalog table `{0}` is already initialized")]
+    CatalogInitialized(iceberg::TableIdent),
+
+    /// The stored or resulting hierarchy violates a rule that spans records.
+    #[error("invalid STAC catalog hierarchy in `{table}`: {reason}")]
+    CatalogGraph {
+        /// The mixed Catalog and Collection table.
+        table: iceberg::TableIdent,
+        /// The violated rule, naming the records involved.
+        reason: String,
+    },
+
+    /// A record could not be converted to or from JSON.
+    #[error("cannot convert `{field}` of a STAC record: {source}")]
+    CatalogJson {
+        /// Column or member being converted, or `record` for a whole row.
+        field: String,
+        /// The underlying JSON error.
+        #[source]
+        source: serde_json::Error,
     },
 
     /// A schema omitted a required column or nested member.

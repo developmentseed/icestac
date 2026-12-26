@@ -1,4 +1,6 @@
-//! STAC Item schemas, writes, and searches for Apache Iceberg v3.
+//! STAC Catalogs, Collections and Items for Apache Iceberg v3.
+//!
+//! Use [`StacCatalog`] to keep Catalogs and Collections as rows of one table.
 //!
 //! Use [`item_schema`] to prepare a table definition from a flattened Arrow
 //! schema, [`ItemWriter`] to post Items to an existing supported table, and
@@ -7,6 +9,7 @@
 #![deny(missing_docs)]
 
 mod binding;
+mod catalog;
 mod error;
 mod geometry;
 mod schema;
@@ -14,6 +17,7 @@ mod scratch;
 mod search;
 mod writer;
 
+pub use catalog::StacCatalog;
 pub use error::{Error, Limit};
 pub use schema::item_schema;
 pub use search::{
