@@ -445,7 +445,7 @@ async fn changed_base_is_rejected_before_any_replay() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, Error::CommitConflict { table, source } if &table == fixture.base.identifier() && source.kind() == ErrorKind::CatalogCommitConflicts)
+        matches!(err, Error::CommitConflict { table, source } if &table == fixture.base.identifier() && source.kind() == ErrorKind::Commit(iceberg::CommitErrorKind::Conflict))
     );
     let actual = fixture.reload().await;
     assert_eq!(actual.metadata(), current.metadata());
@@ -548,7 +548,12 @@ async fn retryable_error_after_apply_is_unknown_without_replay() {
 
 #[tokio::test]
 async fn nonretryable_conflict_from_catalog_is_also_unknown() {
-    check_forwarded_error(false, ErrorKind::CatalogCommitConflicts, false).await;
+    check_forwarded_error(
+        false,
+        ErrorKind::Commit(iceberg::CommitErrorKind::Conflict),
+        false,
+    )
+    .await;
 }
 
 async fn check_forwarded_error(applied: bool, kind: ErrorKind, retryable: bool) {

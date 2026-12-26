@@ -192,7 +192,7 @@ impl Catalog for CommitCatalog<'_> {
         if different_ident || different_metadata || different_location {
             *self.evidence.lock().unwrap() = Evidence::StaleBase;
             return Err(IcebergError::new(
-                ErrorKind::CatalogCommitConflicts,
+                ErrorKind::Commit(iceberg::CommitErrorKind::Conflict),
                 "table changed since Item write planning",
             )
             .with_context("identifier_changed", different_ident.to_string())

@@ -20,9 +20,12 @@ futures = "0.3"
 geo = "0.34"
 geo-traits = "0.3"
 geojson = "1"
-# Pin the Arrow 60 mapping for native Iceberg v3 geometry.
-iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "acf694ccc9ac052175dfef8b63aca3a820f36928" }
-rusqlite = { version = "0.39", features = ["bundled"] }
+# Pin hrodmn/iceberg-rust icestac/main: Apache main plus overwrite, file rewrite,
+# unshredded VARIANT writes (apache/iceberg-rust#3699) and SQLx 0.9.
+iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f627e3d4f79eb6c3ec62632650bd2c827e8b0464" }
+# Matches the libsqlite3-sys 0.40 that the fork's SQL catalog (SQLx 0.9.1) links, so an
+# application using both gets one SQLite library.
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
 serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 stac = "0.17.7"
