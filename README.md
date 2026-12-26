@@ -56,7 +56,7 @@ See the reader integration tests for [projection, filtering and snapshots](tests
 - Use `writer.post(reader, WriteMode::Upsert).await?` if IDs might recur. This is the previous `post(reader)` behavior and the default value of `WriteMode`. It inserts new Items and fully replaces matching Items.
 - Use `writer.post(reader, WriteMode::Append).await?` only when you know all IDs are new. It skips the live ID scan and counts every row as inserted. Replaying an append can leave duplicate Items visible to search. A later upsert of a duplicated ID fails with `DuplicateLiveMatch`.
 
-Both modes reject duplicate IDs within a submission, even across batches. Each non-null geometry must be well-formed WKB with closed rings and must pass geo's OGC validity check (no self-intersecting rings, no non-finite coordinates); otherwise the post fails with `InvalidValue` before anything is published. Tables must already exist, be unpartitioned and unsorted v3 Item tables, and have no live delete files. Schema evolution and table creation are not provided.
+Both modes reject duplicate IDs within a submission, even across batches. Each non-null geometry must be well-formed WKB with closed rings and must pass geo's OGC validity check (no self-intersecting rings, no non-finite coordinates); otherwise the post fails with `InvalidValue` before anything is published. Tables must already exist, be unpartitioned and unsorted v3 Item tables, and have no live delete files. Schema evolution is not provided. `StacCatalog::create_item_table` creates a table with a suitable layout.
 
 Keep the Tokio runtime driving I/O until admitted work drains, even after cancelling a post. On a current-thread runtime, the runtime itself must remain polled. Cancellation does not imply rollback: a commit already started continues. There is no automatic retry or owner reset after an unknown outcome; reconcile externally before replacing an uncertain owner. Scratch is temporary, not a recovery log. Remote recovery remains unverified. See [Resource limits and operational prerequisites](#resource-limits-and-operational-prerequisites) for measured local resource use.
 
@@ -91,7 +91,44 @@ async fn setup(iceberg: Arc<dyn IcebergCatalog>) -> icestac::Result<()> {
 - Records pass through the `stac` models, so a read returns what `stac` would serialize, not the original bytes. An empty `stac_extensions`, `assets` or `item_assets` comes back absent, and extent timestamps come back in UTC.
 - Every mutation rewrites the whole table in one commit against the snapshot it read. This suits thousands of records, not millions. A concurrent change fails the commit with `CommitConflict`. After `CommitUnknown`, reload before retrying.
 
-There is no update, delete or reparent yet, and Collections are not linked to Item tables. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs).
+### Item tables
+
+A Collection can link one Iceberg table that holds its Items. The table lives in the same namespace as the Catalog and Collection table and can have any simple name:
+
+```rust
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::RecordBatchReader;
+use iceberg::Catalog as IcebergCatalog;
+use icestac::{ItemWriter, SearchRequest, StacCatalog, WriteMode, item_schema, search};
+
+async fn load_items(
+    iceberg: Arc<dyn IcebergCatalog>,
+    stac: &StacCatalog,
+    items: impl RecordBatchReader + Send + 'static,
+    scratch: PathBuf,
+) -> icestac::Result<()> {
+    let id = "sentinel-2-l2a";
+    let schema = item_schema(&items.schema())?;
+    let table = stac.create_item_table(id, "s2_l2a", schema).await?;
+    let writer = ItemWriter::new(iceberg, table.identifier().clone(), id, scratch);
+    writer.post(items, WriteMode::Upsert).await?;
+
+    // Later, find the table from the Collection ID alone.
+    let table = stac.item_table(id).await?;
+    let _results = search(&table, SearchRequest::new()).await?;
+    Ok(())
+}
+```
+
+- The link is `{"rel": "items", "type": "application/x-apache-iceberg", "href": "./s2_l2a"}`. The media type is an icestac convention. icestac owns this link; ordinary API `items` links are stored as submitted.
+- A Collection links at most one table, and no two Collections share one. Table names may use ASCII letters, digits, `-`, `.`, `_` and `~`.
+- `link_item_table` adopts a table you already have. It checks the schema and layout, then reads the whole `collection` column and rejects the table if any Item belongs to another Collection. Don't write to the table while linking it.
+- Creating a table and linking it are two Iceberg changes. If the link isn't confirmed, `create_item_table` returns `ItemTableNotLinked` and keeps the empty table. Call `link_item_table` to finish. It is safe to repeat, including after `CommitUnknown`.
+- `item_table` returns `NoItemTable` for a Collection without a link and `TableNotFound` when the linked table is gone. It can't detect a table that was dropped and recreated under the same name.
+
+There is no update, delete, reparent or unlink yet. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs) and [tests/item_tables.rs](tests/item_tables.rs).
 
 ## Resource limits and operational prerequisites
 

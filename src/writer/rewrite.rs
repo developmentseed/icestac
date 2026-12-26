@@ -58,10 +58,11 @@ enum Source<'a> {
 
 /// Visit live descriptors during admission. Finish checking all manifests even
 /// when the caller has already selected a compaction pair.
+// Generic over `check` so a caller whose check is `Sync` gets a `Send` future.
 pub(super) async fn inspect<'a>(
     table: &'a Table,
     requested: &TableIdent,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
     mut visit: impl FnMut(&DataFile),
 ) -> Result<RewriteBase<'a>> {
     check()?;

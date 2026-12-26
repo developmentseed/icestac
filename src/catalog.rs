@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
 use futures::TryStreamExt;
 use iceberg::arrow::{ArrowReaderOptions, schema_to_arrow_schema};
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType,
+    DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, Schema,
 };
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -23,6 +24,8 @@ use serde_json::Value as Json;
 use stac::{Catalog, Collection, Link, Value};
 use uuid::Uuid;
 
+use crate::binding::Binding;
+use crate::writer::check_item_table;
 use crate::writer::guard::{Action, publish};
 use crate::{Error, Result};
 
@@ -47,6 +50,11 @@ const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
 /// is a `parent` link on the child plus a `child` link on the parent. These
 /// managed links use `#id=<percent-encoded id>` fragments that refer to rows
 /// of the same table snapshot.
+///
+/// A Collection can link one Iceberg table that holds its Items. The table
+/// lives in the same namespace, its name need not match the Collection ID, and
+/// no two Collections may share it. The link is an `items` link with the type
+/// `application/x-apache-iceberg` and the href `./<table name>`.
 ///
 /// Every mutation reads the whole table, checks the resulting hierarchy and
 /// replaces the table's data in one Iceberg commit against the snapshot it
@@ -118,7 +126,8 @@ impl StacCatalog {
     /// Add a Collection under `parents`, or under the root if `parents` is empty.
     ///
     /// Link handling matches [`StacCatalog::create_catalog`]. The Collection
-    /// starts without an Item table. Its `extent` is stored unchanged, and the
+    /// starts without an Item table; add one with
+    /// [`StacCatalog::create_item_table`]. Its `extent` is stored unchanged, and the
     /// `bbox`, `geometry`, `start_datetime` and `end_datetime` columns are
     /// derived from the first bounding box and first interval.
     pub async fn create_collection(&self, collection: Collection, parents: &[&str]) -> Result<()> {
@@ -138,6 +147,134 @@ impl StacCatalog {
         let table = self.load().await?;
         let records = self.read(&table).await?;
         Ok(records.into_iter().map(Record::into_value).collect())
+    }
+
+    /// Create an empty Item table and link it to the Collection `collection_id`.
+    ///
+    /// Build `schema` with [`item_schema`](crate::item_schema). The table is an
+    /// unpartitioned, unsorted Iceberg v3 table in the namespace of the
+    /// Catalog and Collection table. `table_name` may use ASCII letters, digits,
+    /// `-`, `.`, `_` and `~`, and need not match the Collection ID.
+    ///
+    /// Creating the table and linking it are two separate Iceberg changes. If
+    /// the first succeeds and the second does not, this returns
+    /// [`Error::ItemTableNotLinked`] and keeps the empty table. Finish with
+    /// [`StacCatalog::link_item_table`]. To set table properties, a location
+    /// or anything else, create the table yourself and then link it.
+    pub async fn create_item_table(
+        &self,
+        collection_id: &str,
+        table_name: &str,
+        schema: Schema,
+    ) -> Result<Table> {
+        // Check everything we can before the first change.
+        Binding::validate_committed(&schema)?;
+        let records = self.read(&self.load().await?).await?;
+        validate(&self.table, &records)?;
+        let invalid = |reason: &str| Error::InvalidItemTable {
+            collection: collection_id.to_owned(),
+            table: table_name.to_owned(),
+            reason: reason.to_owned(),
+        };
+        if claim(&records, collection_id, table_name)? {
+            return Err(invalid("the Collection already links this table"));
+        }
+        let namespace = self.table.namespace();
+        let ident = TableIdent::new(namespace.clone(), table_name.to_owned());
+        if self.catalog.table_exists(&ident).await? {
+            return Err(invalid(
+                "the table already exists; use `link_item_table` to adopt it",
+            ));
+        }
+
+        let creation = TableCreation::builder()
+            .name(table_name.to_owned())
+            .schema(schema)
+            .format_version(FormatVersion::V3)
+            .build();
+        self.catalog.create_table(namespace, creation).await?;
+        self.link_item_table(collection_id, table_name)
+            .await
+            .map_err(|source| Error::ItemTableNotLinked {
+                collection: collection_id.to_owned(),
+                table: ident,
+                source: Box::new(source),
+            })
+    }
+
+    /// Link the existing Item table `table_name` to the Collection `collection_id`.
+    ///
+    /// The table must be in the namespace of the Catalog and Collection table
+    /// and be one that [`ItemWriter`](crate::ItemWriter) can post to. If it has
+    /// Items, this reads their whole `collection` column and fails unless every
+    /// value is `collection_id`. That check covers the snapshot it read: don't
+    /// let anything write to the table while linking it.
+    ///
+    /// Repeating a link that already exists returns the table without checking
+    /// it again or committing, so this is safe to retry after
+    /// [`Error::CommitUnknown`].
+    pub async fn link_item_table(&self, collection_id: &str, table_name: &str) -> Result<Table> {
+        let table = self.load().await?;
+        let mut records = self.read(&table).await?;
+        validate(&self.table, &records)?;
+        let linked = claim(&records, collection_id, table_name)?;
+        let ident = TableIdent::new(self.table.namespace().clone(), table_name.to_owned());
+        let items = self.load_table(&ident).await?;
+        if linked {
+            return Ok(items);
+        }
+
+        check_item_table(&items).await?;
+        if items.metadata().current_snapshot().is_some() {
+            let mut batches = items
+                .scan()
+                .select(["collection"])
+                .build()?
+                .to_arrow(ArrowReaderOptions::builder().build())
+                .await?;
+            while let Some(batch) = batches.try_next().await? {
+                let found = batch.column(0).as_string::<i32>();
+                if let Some(other) = found.iter().find(|value| *value != Some(collection_id)) {
+                    return Err(Error::InvalidItemTable {
+                        collection: collection_id.to_owned(),
+                        table: table_name.to_owned(),
+                        reason: format!("it has an Item with `collection` {other:?}"),
+                    });
+                }
+            }
+        }
+
+        let collection = records
+            .iter_mut()
+            .find(|record| record.id() == collection_id)
+            .expect("`claim` found this Collection");
+        let link = Link::new(format!("./{table_name}"), "items");
+        collection.add_managed(link.r#type(Some(ICEBERG_ITEMS.to_owned())));
+        validate(&self.table, &records)?;
+        self.commit(&table, &records).await?;
+        Ok(items)
+    }
+
+    /// Load the Item table linked to the Collection `collection_id`.
+    ///
+    /// Pass the result to [`search`](crate::search), or its identifier and the
+    /// same Collection ID to [`ItemWriter::new`](crate::ItemWriter::new).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CollectionNotFound`] if there is no such Collection,
+    /// [`Error::NoItemTable`] if it has no link, and [`Error::TableNotFound`]
+    /// naming the Item table if the link is broken.
+    pub async fn item_table(&self, collection_id: &str) -> Result<Table> {
+        let records = self.read(&self.load().await?).await?;
+        validate(&self.table, &records)?;
+        let name = find_collection(&records, collection_id)?
+            .links
+            .iter()
+            .find_map(item_table_name)
+            .ok_or_else(|| Error::NoItemTable(collection_id.to_owned()))?;
+        let ident = TableIdent::new(self.table.namespace().clone(), name.to_owned());
+        self.load_table(&ident).await
     }
 
     async fn create(&self, mut record: Record, parents: &[&str]) -> Result<()> {
@@ -173,13 +310,7 @@ impl StacCatalog {
                     parent: (*parent).to_owned(),
                 });
             };
-            // Keep managed links together, ahead of the producer's own links.
-            let links = stored.links_mut();
-            let after_managed = links
-                .iter()
-                .rposition(is_managed)
-                .map_or(0, |last| last + 1);
-            links.insert(after_managed, Link::new(fragment(&id), "child"));
+            stored.add_managed(Link::new(fragment(&id), "child"));
             managed.push(Link::new(fragment(parent), "parent"));
         }
         record.links_mut().splice(0..0, managed);
@@ -190,23 +321,23 @@ impl StacCatalog {
     }
 
     async fn load(&self) -> Result<Table> {
-        let table = self
-            .catalog
-            .load_table(&self.table)
-            .await
-            .map_err(|source| {
-                let table = self.table.clone();
-                let kind = source.kind();
-                let source = Box::new(source);
-                match kind {
-                    ErrorKind::NamespaceNotFound | ErrorKind::TableNotFound => {
-                        Error::TableNotFound { table, source }
-                    }
-                    _ => Error::TableLoad { table, source },
-                }
-            })?;
+        let table = self.load_table(&self.table).await?;
         schema::check(table.current_schema_ref().as_ref())?;
         Ok(table)
+    }
+
+    async fn load_table(&self, ident: &TableIdent) -> Result<Table> {
+        self.catalog.load_table(ident).await.map_err(|source| {
+            let table = ident.clone();
+            let kind = source.kind();
+            let source = Box::new(source);
+            match kind {
+                ErrorKind::NamespaceNotFound | ErrorKind::TableNotFound => {
+                    Error::TableNotFound { table, source }
+                }
+                _ => Error::TableLoad { table, source },
+            }
+        })
     }
 
     /// Decode every row of the table's current snapshot.
@@ -319,7 +450,8 @@ impl StacCatalog {
 /// Requires unique IDs, one `self` and one `root` link per record, a single
 /// parentless record that is a Catalog, reciprocal parent/child links
 /// between existing records, and a hierarchy without cycles in which the
-/// root reaches every record.
+/// root reaches every record. An Iceberg `items` link must be `./<table>` on a
+/// Collection, with at most one per Collection and per table.
 fn validate<'a>(table: &TableIdent, records: &'a [Record]) -> Result<&'a str> {
     struct Node<'a> {
         record: &'a Record,
@@ -333,8 +465,28 @@ fn validate<'a>(table: &TableIdent, records: &'a [Record]) -> Result<&'a str> {
     };
 
     let mut nodes: HashMap<&str, Node> = HashMap::new();
+    let mut owners: HashMap<&str, &str> = HashMap::new();
     for record in records {
         let id = record.id();
+        let mut item_links = record.links().iter().filter(|link| is_item_link(link));
+        if let Some(link) = item_links.next() {
+            if !matches!(record, Record::Collection(_)) || item_links.next().is_some() {
+                return Err(graph(format!(
+                    "`{id}` has an Iceberg `items` link; only a Collection may, and only one"
+                )));
+            }
+            let name = item_table_name(link).ok_or_else(|| {
+                graph(format!(
+                    "`{id}` has an Iceberg `items` link to `{}`, not `./<table>`",
+                    link.href
+                ))
+            })?;
+            if let Some(other) = owners.insert(name, id) {
+                return Err(graph(format!(
+                    "`{other}` and `{id}` both link Item table `{name}`"
+                )));
+            }
+        }
         let (mut selves, mut roots) = (0, Vec::new());
         let (mut parents, mut children) = (Vec::new(), Vec::new());
         for link in record.links() {
@@ -466,6 +618,16 @@ impl Record {
         }
     }
 
+    /// Add a managed link after the others, ahead of the producer's own links.
+    fn add_managed(&mut self, link: Link) {
+        let links = self.links_mut();
+        let after_managed = links
+            .iter()
+            .rposition(is_managed)
+            .map_or(0, |last| last + 1);
+        links.insert(after_managed, link);
+    }
+
     /// Check a submitted record on its own, before looking at the table.
     fn check(&self) -> Result<()> {
         let (description, license) = match self {
@@ -544,8 +706,71 @@ fn target(link: &Link) -> Option<String> {
 
 /// Whether icestac owns this link, so producers may not submit it.
 fn is_managed(link: &Link) -> bool {
-    matches!(link.rel.as_str(), "self" | "root" | "parent" | "child")
-        || (link.rel == "items" && link.r#type.as_deref() == Some(ICEBERG_ITEMS))
+    matches!(link.rel.as_str(), "self" | "root" | "parent" | "child") || is_item_link(link)
+}
+
+/// Whether this link claims an Iceberg Item table, valid or not.
+fn is_item_link(link: &Link) -> bool {
+    link.rel == "items" && link.r#type.as_deref() == Some(ICEBERG_ITEMS)
+}
+
+/// The table that an Iceberg `items` link names, if its href is `./<table>`.
+fn item_table_name(link: &Link) -> Option<&str> {
+    let name = link.href.strip_prefix("./")?;
+    (is_item_link(link) && is_table_name(name)).then_some(name)
+}
+
+/// Whether `name` can follow `./` in an href without escaping or traversal.
+fn is_table_name(name: &str) -> bool {
+    let unreserved = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte);
+    !matches!(name, "" | "." | "..") && name.bytes().all(unreserved)
+}
+
+fn find_collection<'a>(records: &'a [Record], id: &str) -> Result<&'a Collection> {
+    records
+        .iter()
+        .find_map(|record| match record {
+            Record::Collection(collection) if collection.id == id => Some(collection),
+            _ => None,
+        })
+        .ok_or_else(|| Error::CollectionNotFound(id.to_owned()))
+}
+
+/// Check that the Collection `id` may link the Item table `name`, given
+/// validated `records`. Returns whether it already does.
+fn claim(records: &[Record], id: &str, name: &str) -> Result<bool> {
+    let invalid = |reason: String| Error::InvalidItemTable {
+        collection: id.to_owned(),
+        table: name.to_owned(),
+        reason,
+    };
+    if !is_table_name(name) {
+        return Err(invalid(
+            "a table name may only use ASCII letters, digits, `-`, `.`, `_` and `~`, and cannot be `.` or `..`".into(),
+        ));
+    }
+    let linked = find_collection(records, id)?
+        .links
+        .iter()
+        .find_map(item_table_name);
+    if let Some(linked) = linked {
+        return if linked == name {
+            Ok(true)
+        } else {
+            Err(invalid(format!("the Collection already links `{linked}`")))
+        };
+    }
+    let owner = records.iter().find(|record| {
+        record
+            .links()
+            .iter()
+            .filter_map(item_table_name)
+            .any(|table| table == name)
+    });
+    match owner {
+        Some(owner) => Err(invalid(format!("`{}` already links it", owner.id()))),
+        None => Ok(false),
+    }
 }
 
 #[cfg(test)]

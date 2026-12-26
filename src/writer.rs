@@ -149,8 +149,9 @@ impl WriterLimits {
 /// The table must already exist and be a supported unpartitioned, unsorted
 /// Iceberg v3 Item table without live delete files. The caller supplies a
 /// private local scratch root, preferably on a quota-controlled volume.
-/// Scratch is temporary, not a recovery log. Table creation and schema
-/// evolution are not provided.
+/// Scratch is temporary, not a recovery log. Schema evolution is not provided.
+/// [`StacCatalog::create_item_table`](crate::StacCatalog::create_item_table)
+/// creates a supported table.
 ///
 /// Keep the Tokio runtime running and driving I/O until every admitted attempt
 /// drains, even after its caller cancels or drops the last public handle. A
@@ -183,6 +184,13 @@ struct AttemptConfig {
     events: tests::AttemptEvents,
 }
 
+/// Check that [`ItemWriter`] could post to `table`, from metadata and manifests only.
+pub(crate) async fn check_item_table(table: &Table) -> Result<()> {
+    Binding::validate_committed(table.metadata().current_schema())?;
+    rewrite::inspect(table, table.identifier(), &|| Ok(()), |_| {}).await?;
+    Ok(())
+}
+
 enum OwnerState {
     Ready,
     Blocked,
@@ -193,7 +201,10 @@ impl ItemWriter {
     /// Bind an existing table identifier, the ID of the Collection whose Items
     /// it holds, and a private local scratch root.
     ///
-    /// The Collection ID need not match the table name.
+    /// The Collection ID need not match the table name. For a Collection kept in
+    /// a [`StacCatalog`](crate::StacCatalog), take the identifier from
+    /// [`StacCatalog::item_table`](crate::StacCatalog::item_table) and pass the
+    /// same ID here.
     ///
     /// This does not access the catalog or create the table or scratch root.
     /// The caller must uphold the ownership and runtime requirements described

@@ -1,0 +1,472 @@
+//! Item tables linked to Collections through the public `StacCatalog` API.
+
+pub mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use arrow_array::cast::AsArray;
+use async_trait::async_trait;
+use common::{COLLECTION, Fixture, items, reader};
+use futures::TryStreamExt;
+use iceberg::memory::MemoryCatalog;
+use iceberg::spec::Schema;
+use iceberg::table::Table;
+use iceberg::{
+    Catalog as IcebergCatalog, Error as IcebergError, ErrorKind, Namespace, NamespaceIdent,
+    TableCommit, TableCreation, TableIdent, UpdateTableResult,
+};
+use icestac::{Error, ItemWriter, SearchRequest, StacCatalog, WriteMode, item_schema, search};
+use stac::{Catalog, Collection, Link, Value};
+use tempfile::tempdir;
+
+const ICEBERG: &str = "application/x-apache-iceberg";
+
+/// The Catalog and Collection table, in the same namespace as the fixture's Item table.
+fn records_table(fixture: &Fixture) -> TableIdent {
+    TableIdent::new(fixture.ident.namespace().clone(), "collections".into())
+}
+
+fn open(fixture: &Fixture, catalog: Arc<dyn IcebergCatalog>) -> StacCatalog {
+    StacCatalog::new(catalog, records_table(fixture))
+}
+
+/// A catalog holding the root, [`COLLECTION`] and a second Collection `other`.
+async fn setup() -> (Fixture, StacCatalog) {
+    let fixture = Fixture::new().await;
+    let stac = open(&fixture, fixture.catalog.clone());
+    stac.init(Catalog::new("root", "Root")).await.unwrap();
+    for id in [COLLECTION, "other"] {
+        stac.create_collection(Collection::new(id, "Items"), &[])
+            .await
+            .unwrap();
+    }
+    (fixture, stac)
+}
+
+fn schema() -> Schema {
+    item_schema(items([], 0).schema_ref()).unwrap()
+}
+
+/// The `(href, type)` of every `items` link on the Collection `id`.
+async fn item_links(stac: &StacCatalog, id: &str) -> Vec<(String, Option<String>)> {
+    let Some(Value::Collection(collection)) = stac.get(id).await.unwrap() else {
+        panic!("no Collection `{id}`");
+    };
+    let links = collection.links.into_iter();
+    links
+        .filter(|link| link.rel == "items")
+        .map(|link| (link.href, link.r#type))
+        .collect()
+}
+
+fn iceberg_link(table: &str) -> (String, Option<String>) {
+    (format!("./{table}"), Some(ICEBERG.into()))
+}
+
+/// The rule reported by an `InvalidItemTable` error.
+fn refused<T: std::fmt::Debug>(result: icestac::Result<T>) -> String {
+    match result {
+        Err(Error::InvalidItemTable { reason, .. }) => reason,
+        other => panic!("expected InvalidItemTable, got {other:?}"),
+    }
+}
+
+fn snapshots(table: &Table) -> usize {
+    table.metadata().snapshots().count()
+}
+
+#[tokio::test]
+async fn a_collection_finds_its_items_in_a_table_with_another_name() {
+    let (fixture, stac) = setup().await;
+    let mut api = Collection::new("with-api", "Also served by an API");
+    api.links.push(
+        Link::new("https://example.org/items", "items").r#type(Some("application/geo+json".into())),
+    );
+    stac.create_collection(api, &[]).await.unwrap();
+
+    let created = stac
+        .create_item_table(COLLECTION, "s2_l2a", schema())
+        .await
+        .unwrap();
+    assert_eq!(created.identifier().name(), "s2_l2a");
+    stac.create_item_table("with-api", "api.items-v1", schema())
+        .await
+        .unwrap();
+
+    // A fresh handle resolves the link, then posts and searches by Collection ID.
+    let stac = open(&fixture, fixture.catalog.clone());
+    let table = stac.item_table(COLLECTION).await.unwrap();
+    assert_eq!(table.identifier(), created.identifier());
+    let scratch = tempdir().unwrap();
+    let writer = |collection: &str| {
+        ItemWriter::new(
+            fixture.catalog.clone(),
+            table.identifier().clone(),
+            collection,
+            scratch.path().into(),
+        )
+    };
+    let batch = items(0..5, 1);
+    // The table name is not accepted in place of the Collection ID.
+    let wrong = writer("s2_l2a")
+        .post(reader(&batch, 5), WriteMode::Upsert)
+        .await;
+    assert!(matches!(
+        wrong,
+        Err(Error::InvalidValue { field, .. }) if field == "collection"
+    ));
+    let posted = writer(COLLECTION)
+        .post(reader(&batch, 5), WriteMode::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(posted.inserted, 5);
+
+    let table = stac.item_table(COLLECTION).await.unwrap();
+    let found: Vec<_> = search(&table, SearchRequest::new())
+        .await
+        .unwrap()
+        .batches
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(found.iter().map(|batch| batch.num_rows()).sum::<usize>(), 5);
+    let collections = found[0].column_by_name("collection").unwrap();
+    assert_eq!(collections.as_string::<i32>().value(0), COLLECTION);
+
+    assert_eq!(
+        item_links(&stac, COLLECTION).await,
+        [iceberg_link("s2_l2a")]
+    );
+    // The managed link leaves the producer's own `items` link alone.
+    assert_eq!(
+        item_links(&stac, "with-api").await,
+        [
+            iceberg_link("api.items-v1"),
+            (
+                "https://example.org/items".into(),
+                Some("application/geo+json".into())
+            )
+        ]
+    );
+}
+
+#[tokio::test]
+async fn links_an_existing_table_only_if_its_items_match() {
+    let (fixture, stac) = setup().await;
+    let name = fixture.ident.name();
+    fixture
+        .writer()
+        .post(reader(&items(0..5, 1), 5), WriteMode::Upsert)
+        .await
+        .unwrap();
+
+    let reason = refused(stac.link_item_table("other", name).await);
+    assert!(reason.contains(COLLECTION), "{reason}");
+    assert!(item_links(&stac, "other").await.is_empty());
+
+    stac.link_item_table(COLLECTION, name).await.unwrap();
+    assert_eq!(item_links(&stac, COLLECTION).await, [iceberg_link(name)]);
+
+    // Repeating the link adds no commit.
+    let records = || async {
+        let table = fixture.catalog.load_table(&records_table(&fixture)).await;
+        snapshots(&table.unwrap())
+    };
+    let before = records().await;
+    stac.link_item_table(COLLECTION, name).await.unwrap();
+    assert_eq!(records().await, before);
+}
+
+#[tokio::test]
+async fn invalid_links_leave_no_table_or_link_behind() {
+    let (fixture, stac) = setup().await;
+    assert!(matches!(
+        stac.item_table(COLLECTION).await,
+        Err(Error::NoItemTable(id)) if id == COLLECTION
+    ));
+    // Neither a missing record nor a Catalog can have an Item table.
+    for id in ["missing", "root"] {
+        assert!(matches!(
+            stac.create_item_table(id, "unused", schema()).await,
+            Err(Error::CollectionNotFound(_))
+        ));
+        assert!(matches!(
+            stac.item_table(id).await,
+            Err(Error::CollectionNotFound(_))
+        ));
+    }
+    for name in ["", ".", "..", "a/b", "../a", "a b", "a%2Fb", "ü"] {
+        let reason = refused(stac.create_item_table(COLLECTION, name, schema()).await);
+        assert!(reason.contains("may only use"), "{name}: {reason}");
+        refused(stac.link_item_table(COLLECTION, name).await);
+    }
+    assert!(matches!(
+        stac.link_item_table(COLLECTION, "missing").await,
+        Err(Error::TableNotFound { table, .. }) if table.name() == "missing"
+    ));
+    // The records table is not an Item table.
+    assert!(
+        stac.link_item_table(COLLECTION, "collections")
+            .await
+            .is_err()
+    );
+    let not_items = Schema::builder().build().unwrap();
+    assert!(
+        stac.create_item_table(COLLECTION, "unused", not_items)
+            .await
+            .is_err()
+    );
+    let existing = stac.create_item_table(COLLECTION, fixture.ident.name(), schema());
+    assert!(refused(existing.await).contains("already exists"));
+
+    stac.create_item_table(COLLECTION, "mine", schema())
+        .await
+        .unwrap();
+    // One table per Collection, one Collection per table.
+    for (id, name, expected) in [
+        (COLLECTION, "second", "already links `mine`"),
+        ("other", "mine", "`items.v1` already links it"),
+    ] {
+        let created = refused(stac.create_item_table(id, name, schema()).await);
+        assert!(created.contains(expected), "{created}");
+        let linked = refused(stac.link_item_table(id, name).await);
+        assert!(linked.contains(expected), "{linked}");
+    }
+    assert!(item_links(&stac, "other").await.is_empty());
+    let namespace = fixture.ident.namespace();
+    let mut tables: Vec<_> = fixture
+        .catalog
+        .list_tables(namespace)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|table| table.name().to_owned())
+        .collect();
+    tables.sort();
+    assert_eq!(tables, ["collections", "items_table", "mine"]);
+
+    // A link whose table is gone is broken, not empty, and is not refilled.
+    let mine = TableIdent::new(namespace.clone(), "mine".into());
+    fixture.catalog.drop_table(&mine).await.unwrap();
+    assert!(matches!(
+        stac.item_table(COLLECTION).await,
+        Err(Error::TableNotFound { table, .. }) if table == mine
+    ));
+    let refill = stac.create_item_table(COLLECTION, "mine", schema());
+    assert!(refused(refill.await).contains("already links this table"));
+}
+
+#[tokio::test]
+async fn a_stale_base_conflicts_and_keeps_the_concurrent_change() {
+    let (fixture, stac) = setup().await;
+    // The write starts from the first load, which is stale once it returns.
+    let faulty = FaultyCatalog::new(&fixture, Fault::ChangeAfterLoad(1));
+    let result = open(&fixture, faulty)
+        .create_catalog(Catalog::new("late", "Loses the race"), &[])
+        .await;
+    assert!(
+        matches!(result, Err(Error::CommitConflict { .. })),
+        "{result:?}"
+    );
+    assert!(stac.get("concurrent").await.unwrap().is_some());
+    assert!(stac.get("late").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_link_keeps_the_new_table_for_a_later_link() {
+    let (fixture, stac) = setup().await;
+    // Load 1 checks the request. Load 2 is the base of the link commit.
+    let faulty = FaultyCatalog::new(&fixture, Fault::ChangeAfterLoad(2));
+    let result = open(&fixture, faulty)
+        .create_item_table(COLLECTION, "s2_l2a", schema())
+        .await;
+    let Err(Error::ItemTableNotLinked { table, source, .. }) = result else {
+        panic!("expected ItemTableNotLinked, got {result:?}");
+    };
+    assert_eq!(table.name(), "s2_l2a");
+    assert!(
+        matches!(*source, Error::CommitConflict { .. }),
+        "{source:?}"
+    );
+    assert!(matches!(
+        stac.item_table(COLLECTION).await,
+        Err(Error::NoItemTable(_))
+    ));
+
+    stac.link_item_table(COLLECTION, "s2_l2a").await.unwrap();
+    assert_eq!(
+        stac.item_table(COLLECTION).await.unwrap().identifier(),
+        &table
+    );
+    assert!(stac.get("concurrent").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn linking_again_settles_an_unknown_commit() {
+    let (fixture, stac) = setup().await;
+    let faulty = FaultyCatalog::new(&fixture, Fault::LoseAcknowledgement);
+    let result = open(&fixture, faulty)
+        .create_item_table(COLLECTION, "s2_l2a", schema())
+        .await;
+    let Err(Error::ItemTableNotLinked { source, .. }) = result else {
+        panic!("expected ItemTableNotLinked, got {result:?}");
+    };
+    assert!(matches!(*source, Error::CommitUnknown { .. }), "{source:?}");
+
+    // The commit did land, so this finds the link instead of adding another.
+    stac.link_item_table(COLLECTION, "s2_l2a").await.unwrap();
+    assert_eq!(
+        item_links(&stac, COLLECTION).await,
+        [iceberg_link("s2_l2a")]
+    );
+}
+
+#[test]
+fn futures_can_move_between_threads() {
+    fn assert_send<T: Send>(_: T) {}
+    // Type checks only; nothing here is polled.
+    let _ = |stac: &StacCatalog, schema: Schema| {
+        assert_send(stac.create_item_table("a", "b", schema));
+        assert_send(stac.link_item_table("a", "b"));
+        assert_send(stac.item_table("a"));
+    };
+}
+
+#[derive(Debug)]
+enum Fault {
+    /// Return the nth load of the records table as it was before another
+    /// writer adds the Catalog `concurrent`.
+    ChangeAfterLoad(usize),
+    /// Apply the first update, then report a failure.
+    LoseAcknowledgement,
+}
+
+/// The fixture's real catalog with one fault, and only the calls these tests need.
+#[derive(Debug)]
+struct FaultyCatalog {
+    inner: Arc<MemoryCatalog>,
+    records: TableIdent,
+    fault: Mutex<Option<Fault>>,
+}
+
+impl FaultyCatalog {
+    fn new(fixture: &Fixture, fault: Fault) -> Arc<Self> {
+        Arc::new(Self {
+            inner: fixture.catalog.clone(),
+            records: records_table(fixture),
+            fault: Mutex::new(Some(fault)),
+        })
+    }
+}
+
+#[async_trait]
+impl IcebergCatalog for FaultyCatalog {
+    async fn load_table(&self, ident: &TableIdent) -> iceberg::Result<Table> {
+        let table = self.inner.load_table(ident).await?;
+        let change = {
+            // Drop the lock before awaiting below.
+            let mut fault = self.fault.lock().unwrap();
+            match &mut *fault {
+                Some(Fault::ChangeAfterLoad(remaining)) if *ident == self.records => {
+                    *remaining -= 1;
+                    let now = *remaining == 0;
+                    if now {
+                        *fault = None;
+                    }
+                    now
+                }
+                _ => false,
+            }
+        };
+        if change {
+            StacCatalog::new(self.inner.clone(), self.records.clone())
+                .create_catalog(Catalog::new("concurrent", "Wins the race"), &[])
+                .await
+                .unwrap();
+        }
+        Ok(table)
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> iceberg::Result<UpdateTableResult> {
+        let result = self.inner.update_table(commit).await?;
+        match self.fault.lock().unwrap().take() {
+            Some(Fault::LoseAcknowledgement) => Err(IcebergError::new(
+                ErrorKind::Unexpected,
+                "lost acknowledgement",
+            )),
+            _ => Ok(result),
+        }
+    }
+
+    async fn create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> iceberg::Result<Table> {
+        self.inner.create_table(namespace, creation).await
+    }
+
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+
+    async fn list_namespaces(
+        &self,
+        _: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        unimplemented!()
+    }
+
+    async fn create_namespace(
+        &self,
+        _: &NamespaceIdent,
+        _: HashMap<String, String>,
+    ) -> iceberg::Result<Namespace> {
+        unimplemented!()
+    }
+
+    async fn get_namespace(&self, _: &NamespaceIdent) -> iceberg::Result<Namespace> {
+        unimplemented!()
+    }
+
+    async fn namespace_exists(&self, _: &NamespaceIdent) -> iceberg::Result<bool> {
+        unimplemented!()
+    }
+
+    async fn update_namespace(
+        &self,
+        _: &NamespaceIdent,
+        _: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        unimplemented!()
+    }
+
+    async fn drop_namespace(&self, _: &NamespaceIdent) -> iceberg::Result<()> {
+        unimplemented!()
+    }
+
+    async fn list_tables(&self, _: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        unimplemented!()
+    }
+
+    async fn drop_table(&self, _: &TableIdent) -> iceberg::Result<()> {
+        unimplemented!()
+    }
+
+    async fn purge_table(&self, _: &TableIdent) -> iceberg::Result<()> {
+        unimplemented!()
+    }
+
+    async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> iceberg::Result<()> {
+        unimplemented!()
+    }
+
+    async fn register_table(&self, _: &TableIdent, _: String) -> iceberg::Result<Table> {
+        unimplemented!()
+    }
+
+    async fn unregister_table(&self, _: &TableIdent) -> iceberg::Result<Table> {
+        unimplemented!()
+    }
+}

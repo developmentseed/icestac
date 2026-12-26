@@ -4,7 +4,7 @@
 use iceberg::{NamespaceIdent, TableIdent};
 use stac::{Catalog, Collection, Link};
 
-use super::{Record, fragment, validate};
+use super::{ICEBERG_ITEMS, Record, fragment, validate};
 use crate::Error;
 
 /// A record whose managed links are exactly `links`, as `(rel, target ID)`.
@@ -179,4 +179,34 @@ fn rejects_cycles_and_unreachable_records() {
         ),
     ];
     assert!(reason(&island).contains("not reachable from `root`"));
+}
+
+#[test]
+fn rejects_invalid_item_table_links() {
+    let claims = |id: &'static str, collection: bool, hrefs: &[&str]| {
+        let mut record = record(
+            id,
+            collection,
+            &[("self", id), ("root", "root"), ("parent", "root")],
+        );
+        for href in hrefs {
+            let link = Link::new(href, "items").r#type(Some(ICEBERG_ITEMS.into()));
+            record.links_mut().push(link);
+        }
+        record
+    };
+    let on_catalog = [root(&["a"]), claims("a", false, &["./t"])];
+    assert!(reason(&on_catalog).contains("only a Collection may"));
+    let two_tables = [root(&["a"]), claims("a", true, &["./t", "./u"])];
+    assert!(reason(&two_tables).contains("only one"));
+    for href in ["t", "./", "./..", "../t", "./other/t", "s3://bucket/t"] {
+        let elsewhere = [root(&["a"]), claims("a", true, &[href])];
+        assert!(reason(&elsewhere).contains("not `./<table>`"), "{href}");
+    }
+    let shared = [
+        root(&["a", "b"]),
+        claims("a", true, &["./t"]),
+        claims("b", true, &["./t"]),
+    ];
+    assert!(reason(&shared).contains("`a` and `b` both link Item table `t`"));
 }

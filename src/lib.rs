@@ -1,6 +1,7 @@
 //! STAC Catalogs, Collections and Items for Apache Iceberg v3.
 //!
-//! Use [`StacCatalog`] to keep Catalogs and Collections as rows of one table.
+//! Use [`StacCatalog`] to keep Catalogs and Collections as rows of one table
+//! and to link each Collection to the table that holds its Items.
 //!
 //! Use [`item_schema`] to prepare a table definition from a flattened Arrow
 //! schema, [`ItemWriter`] to post Items to an existing supported table, and

@@ -114,6 +114,43 @@ pub enum Error {
         reason: String,
     },
 
+    /// The STAC catalog has no Collection with this ID. A Catalog may have it.
+    #[error("no Collection with ID `{0}` was found")]
+    CollectionNotFound(String),
+
+    /// The Collection exists but has no linked Item table.
+    #[error("Collection `{0}` has no linked Item table")]
+    NoItemTable(String),
+
+    /// An Item table cannot be created for, or linked to, a Collection.
+    #[error("cannot link Item table `{table}` to Collection `{collection}`: {reason}")]
+    InvalidItemTable {
+        /// ID of the Collection.
+        collection: String,
+        /// Requested table name, without its namespace.
+        table: String,
+        /// The violated rule.
+        reason: String,
+    },
+
+    /// A new Item table was created, but its link was not confirmed.
+    ///
+    /// The empty table is kept. Finish with
+    /// [`StacCatalog::link_item_table`](crate::StacCatalog::link_item_table),
+    /// which succeeds without a commit if the link did land.
+    #[error(
+        "created Item table `{table}` but did not confirm its link to Collection `{collection}`: {source}"
+    )]
+    ItemTableNotLinked {
+        /// ID of the Collection.
+        collection: String,
+        /// The table that was created.
+        table: iceberg::TableIdent,
+        /// Why the link failed.
+        #[source]
+        source: Box<Error>,
+    },
+
     /// A record could not be converted to or from JSON.
     #[error("cannot convert `{field}` of a STAC record: {source}")]
     CatalogJson {
