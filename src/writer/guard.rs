@@ -15,14 +15,14 @@ use iceberg::{
 use crate::{Error, Result};
 
 #[derive(Clone, Copy)]
-pub(super) enum Action {
+pub(crate) enum Action {
     Overwrite,
     Replace,
 }
 
 /// Drive one native transaction. Only `CommitUnknown` requires preserving staged
 /// files and blocking the owner; all other errors occurred before forwarding.
-pub(super) async fn publish(
+pub(crate) async fn publish(
     action: Action,
     catalog: Arc<dyn Catalog>,
     base: &Table,
@@ -82,10 +82,7 @@ pub(super) async fn publish(
         }),
         Evidence::StaleBase => Err(Error::CommitConflict {
             table: table.clone(),
-            source: Box::new(native_error(
-                native,
-                "table changed since Item write planning",
-            )),
+            source: Box::new(native_error(native, "table changed since write planning")),
         }),
         Evidence::NotLoaded | Evidence::Loading | Evidence::Verified => Err(failed(native_error(
             native,
@@ -193,7 +190,7 @@ impl Catalog for CommitCatalog<'_> {
             *self.evidence.lock().unwrap() = Evidence::StaleBase;
             return Err(IcebergError::new(
                 ErrorKind::Commit(iceberg::CommitErrorKind::Conflict),
-                "table changed since Item write planning",
+                "table changed since write planning",
             )
             .with_context("identifier_changed", different_ident.to_string())
             .with_context("metadata_changed", different_metadata.to_string())

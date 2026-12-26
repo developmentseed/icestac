@@ -329,7 +329,7 @@ pub enum Error {
     AttemptBlocked(iceberg::TableIdent),
 
     /// The table changed after planning and no update was forwarded.
-    #[error("cannot commit Items to `{table}`: {source}")]
+    #[error("cannot commit to `{table}`: {source}")]
     CommitConflict {
         /// Target Iceberg table.
         table: iceberg::TableIdent,
@@ -339,7 +339,7 @@ pub enum Error {
     },
 
     /// The native commit failed before forwarding an update.
-    #[error("commit of Items to `{table}` failed before publication: {source}")]
+    #[error("commit to `{table}` failed before publication: {source}")]
     CommitFailed {
         /// Target Iceberg table.
         table: iceberg::TableIdent,

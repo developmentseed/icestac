@@ -16,7 +16,7 @@ use crate::binding::Binding;
 use crate::scratch::Scratch;
 use crate::{Error, Limit, Result};
 
-mod guard;
+pub(crate) mod guard;
 mod rewrite;
 
 enum Attempt {
