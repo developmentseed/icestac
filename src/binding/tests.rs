@@ -4,7 +4,6 @@ use arrow_array::{
     StringArray, TimestampMillisecondArray, TimestampNanosecondArray,
 };
 use iceberg::spec::{GeometryType, ListType, NestedField, StructType};
-use iceberg::{NamespaceIdent, TableIdent};
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType};
 
@@ -15,10 +14,6 @@ const COLLECTION: &str = "foo.bar";
 const POINT: &[u8] = &[
     1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
-
-fn table() -> TableIdent {
-    TableIdent::new(NamespaceIdent::new("stac".into()), COLLECTION.into())
-}
 
 fn geometry(ty: DataType, crs: Option<&str>, edges: Option<WkbEdges>) -> Field {
     Field::new("geometry", ty, true)
@@ -164,7 +159,7 @@ fn column<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
 }
 
 fn bind(batch: &RecordBatch) -> Binding {
-    Binding::new(&committed(), batch.schema(), &table()).unwrap()
+    Binding::new(&committed(), batch.schema(), COLLECTION).unwrap()
 }
 
 fn add_column(batch: &RecordBatch, name: &str, array: ArrayRef) -> RecordBatch {
@@ -179,7 +174,7 @@ fn add_column(batch: &RecordBatch, name: &str, array: ArrayRef) -> RecordBatch {
 fn storage_order_values_metadata_and_physical_ids_come_from_committed_schema() {
     let batch = producer();
     let committed = committed();
-    let bound = Binding::new(&committed, batch.schema(), &table()).unwrap();
+    let bound = Binding::new(&committed, batch.schema(), COLLECTION).unwrap();
     let normalized = bound.normalize(&batch).unwrap();
     assert_eq!(
         normalized.schema_ref().as_ref(),
@@ -276,7 +271,7 @@ fn missing_extra_duplicate_and_reserved_columns_are_rejected_at_binding() {
     let clean = batch.schema();
     let committed = committed();
     let bind_schema =
-        |fields: Vec<FieldRef>| Binding::new(&committed, Arc::new(Schema::new(fields)), &table());
+        |fields: Vec<FieldRef>| Binding::new(&committed, Arc::new(Schema::new(fields)), COLLECTION);
     let mut fields = clean.fields().to_vec();
     fields.remove(clean.index_of("title").unwrap());
     assert!(matches!(bind_schema(fields), Err(Error::MissingField(field)) if field == "title"));
@@ -315,7 +310,7 @@ fn missing_extra_duplicate_and_reserved_columns_are_rejected_at_binding() {
             .build()
             .unwrap();
         assert!(
-            matches!(Binding::new(&committed, clean.clone(), &table()), Err(Error::ReservedField(field)) if field == name)
+            matches!(Binding::new(&committed, clean.clone(), COLLECTION), Err(Error::ReservedField(field)) if field == name)
         );
     }
 }
@@ -350,7 +345,7 @@ fn renamed_child_does_not_take_arrows_positional_fallback() {
         Arc::new(assets),
     );
     assert!(
-        matches!(Binding::new(&committed, renamed.schema(), &table()), Err(Error::MissingField(path)) if path == "assets.visual.href")
+        matches!(Binding::new(&committed, renamed.schema(), COLLECTION), Err(Error::MissingField(path)) if path == "assets.visual.href")
     );
     let declared = replace(
         &batch,
@@ -358,7 +353,7 @@ fn renamed_child_does_not_take_arrows_positional_fallback() {
         relabeled,
     )
     .schema();
-    let binding = Binding::new(&committed, declared.clone(), &table()).unwrap();
+    let binding = Binding::new(&committed, declared.clone(), COLLECTION).unwrap();
     let mislabeled = RecordBatch::try_new_with_options(
         declared,
         renamed.columns().to_vec(),
@@ -409,7 +404,7 @@ fn dictionary_nulls_empty_ids_and_dotted_collection_identity_use_values() {
         (
             "collection",
             dict(vec![Some(0), Some(1)], vec![Some("bar"), Some(COLLECTION)]),
-            "does not match the target table name",
+            "does not match the expected Collection ID",
         ),
     ] {
         let invalid = replace(
@@ -560,7 +555,7 @@ fn unsupported_link_layouts_fail_before_reading_rows() {
             Arc::new(Field::new("links", layout, true));
         let declared = Arc::new(Schema::new(fields));
         assert!(
-            matches!(Binding::new(&committed(), declared, &table()), Err(Error::SchemaMismatch { field, .. }) if field == "links")
+            matches!(Binding::new(&committed(), declared, COLLECTION), Err(Error::SchemaMismatch { field, .. }) if field == "links")
         );
     }
 }
@@ -675,7 +670,7 @@ fn incompatible_geometry_semantics_fail_without_relabeling_values() {
     ] {
         let batch = replace(&batch, field, column(&batch, "geometry").clone());
         assert!(
-            matches!(Binding::new(&committed(), batch.schema(), &table()), Err(Error::SchemaMismatch { field, .. }) if field == "geometry")
+            matches!(Binding::new(&committed(), batch.schema(), COLLECTION), Err(Error::SchemaMismatch { field, .. }) if field == "geometry")
         );
     }
 }
@@ -721,7 +716,7 @@ fn map_binding_skips_hidden_entries_and_keeps_visible_keys_and_values() {
         .to_vec();
     fields.push(Arc::new(target_field));
     let committed = item_schema(&Schema::new(fields)).unwrap();
-    let binding = Binding::new(&committed, valid.schema(), &table()).unwrap();
+    let binding = Binding::new(&committed, valid.schema(), COLLECTION).unwrap();
     let normalized = binding.normalize(&valid).unwrap();
     let map = column(&normalized, "observations").as_map();
     assert!(map.is_null(0));
@@ -773,7 +768,7 @@ fn timestamp_dictionaries_only_cast_visible_values_under_nested_structs() {
         true,
     )));
     let committed = item_schema(&Schema::new(fields)).unwrap();
-    let binding = Binding::new(&committed, valid.schema(), &table()).unwrap();
+    let binding = Binding::new(&committed, valid.schema(), COLLECTION).unwrap();
     let normalized = binding.normalize(&valid).unwrap();
     let publisher = column(&normalized, "publisher").as_struct();
     assert!(publisher.is_null(0));
@@ -802,7 +797,7 @@ fn schema_binding_rejects_numeric_coercion_to_string() {
         Arc::new(numbers),
     );
     assert!(
-        matches!(Binding::new(&committed(), batch.schema(), &table()), Err(Error::SchemaMismatch { field, .. }) if field == "title")
+        matches!(Binding::new(&committed(), batch.schema(), COLLECTION), Err(Error::SchemaMismatch { field, .. }) if field == "title")
     );
 }
 

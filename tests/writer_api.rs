@@ -11,7 +11,7 @@ async fn post_from_another_crate(
     scratch_root: PathBuf,
     reader: Box<dyn RecordBatchReader + Send>,
 ) -> Result<PostResult> {
-    ItemWriter::new(catalog, table, scratch_root)
+    ItemWriter::new(catalog, table, "collection", scratch_root)
         .post(reader, WriteMode::Upsert)
         .await
 }
@@ -29,7 +29,7 @@ fn limited_writer(
     let limits = WriterLimits::default()
         .with_max_scratch_bytes(1 << 30)
         .with_max_batch_bytes(64 << 20);
-    let writer = ItemWriter::new(catalog, table, scratch_root).with_limits(limits);
+    let writer = ItemWriter::new(catalog, table, "collection", scratch_root).with_limits(limits);
     (writer, limits.max_scratch_bytes, limits.max_batch_bytes)
 }
 

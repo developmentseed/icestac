@@ -281,7 +281,7 @@ fn assert_values(table: &Table, rows: &HashMap<String, Row>, items: &[(&str, &st
     let binding = Binding::new(
         table.metadata().current_schema(),
         expected.schema(),
-        table.identifier(),
+        COLLECTION,
     )
     .unwrap();
     let expected = binding.normalize(&expected).unwrap();

@@ -32,8 +32,11 @@ use icestac::{ItemWriter, item_schema};
 use parquet_geospatial::{WkbMetadata, WkbType};
 use tempfile::{TempDir, tempdir, tempdir_in};
 
-/// The table name, which is also the Collection ID every Item must carry.
+/// The Collection ID every Item must carry.
 pub const COLLECTION: &str = "items.v1";
+
+/// The Item table name, deliberately different from [`COLLECTION`].
+const TABLE: &str = "items_table";
 
 /// A temporary warehouse and scratch root with one empty v3 Item table.
 pub struct Fixture {
@@ -44,7 +47,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// Create a local catalog and an unpartitioned v3 table named [`COLLECTION`].
+    /// Create a local catalog and an unpartitioned v3 table for [`COLLECTION`].
     pub async fn new() -> Self {
         Self::with_options(None, HashMap::new()).await
     }
@@ -86,7 +89,7 @@ impl Fixture {
             .await
             .unwrap();
         let creation = TableCreation::builder()
-            .name(COLLECTION.into())
+            .name(TABLE.into())
             .schema(item_schema(schema).unwrap())
             .format_version(FormatVersion::V3)
             .properties(properties)
@@ -96,7 +99,7 @@ impl Fixture {
             _warehouse: warehouse,
             scratch,
             catalog: Arc::new(catalog),
-            ident: TableIdent::new(namespace, COLLECTION.into()),
+            ident: TableIdent::new(namespace, TABLE.into()),
         }
     }
 
@@ -105,6 +108,7 @@ impl Fixture {
         ItemWriter::new(
             self.catalog.clone(),
             self.ident.clone(),
+            COLLECTION,
             self.scratch.path().into(),
         )
     }

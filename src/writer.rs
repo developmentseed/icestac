@@ -168,6 +168,7 @@ impl std::fmt::Debug for ItemWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ItemWriter")
             .field("table", &self.config.table)
+            .field("collection_id", &self.config.collection_id)
             .field("scratch_root", &self.config.scratch_root)
             .finish_non_exhaustive()
     }
@@ -176,6 +177,7 @@ impl std::fmt::Debug for ItemWriter {
 struct AttemptConfig {
     catalog: Arc<dyn Catalog>,
     table: TableIdent,
+    collection_id: String,
     scratch_root: PathBuf,
     #[cfg(test)]
     events: tests::AttemptEvents,
@@ -188,16 +190,25 @@ enum OwnerState {
 }
 
 impl ItemWriter {
-    /// Bind an existing table identifier and private local scratch root.
+    /// Bind an existing table identifier, the ID of the Collection whose Items
+    /// it holds, and a private local scratch root.
+    ///
+    /// The Collection ID need not match the table name.
     ///
     /// This does not access the catalog or create the table or scratch root.
     /// The caller must uphold the ownership and runtime requirements described
     /// on [`ItemWriter`].
-    pub fn new(catalog: Arc<dyn Catalog>, table: TableIdent, scratch_root: PathBuf) -> Self {
+    pub fn new(
+        catalog: Arc<dyn Catalog>,
+        table: TableIdent,
+        collection_id: impl Into<String>,
+        scratch_root: PathBuf,
+    ) -> Self {
         Self {
             config: Arc::new(AttemptConfig {
                 catalog,
                 table,
+                collection_id: collection_id.into(),
                 scratch_root,
                 #[cfg(test)]
                 events: tests::AttemptEvents::default(),
@@ -224,7 +235,7 @@ impl ItemWriter {
     /// know all IDs are new. [`WriteMode::Append`] counts every row as inserted.
     ///
     /// The reader must own its input and declare a schema compatible with the
-    /// existing table. The whole table name is the expected Collection ID.
+    /// existing table. Every row's `collection` must equal the owner's Collection ID.
     /// Empty submissions, duplicate IDs within the submission and invalid rows are rejected,
     /// including geometry that is malformed WKB or fails OGC validity. A
     /// repeated post can create another snapshot; there is no automatic retry.
@@ -499,7 +510,7 @@ impl AttemptConfig {
         let binding = Binding::new(
             table.metadata().current_schema(),
             declared,
-            table.identifier(),
+            &self.collection_id,
         );
         check_cancelled()?;
         let binding = binding?;

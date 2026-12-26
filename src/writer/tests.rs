@@ -155,7 +155,7 @@ impl Fixture {
             _warehouse: warehouse,
             scratch,
             catalog: Arc::new(catalog),
-            ident: TableIdent::new(namespace, COLLECTION.into()),
+            ident: TableIdent::new(namespace, "test_items".into()),
         }
     }
 
@@ -179,7 +179,12 @@ impl Fixture {
     }
 
     fn writer_with(&self, catalog: Arc<dyn Catalog>) -> ItemWriter {
-        ItemWriter::new(catalog, self.ident.clone(), self.scratch.path().into())
+        ItemWriter::new(
+            catalog,
+            self.ident.clone(),
+            COLLECTION,
+            self.scratch.path().into(),
+        )
     }
 }
 

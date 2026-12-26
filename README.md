@@ -51,7 +51,7 @@ See the reader integration tests for [projection, filtering and snapshots](tests
 
 ## Rust Item writes
 
-`ItemWriter::new` binds a native catalog, table identifier and caller-owned private local scratch root. Share one owner per physical table across callers, and exclude independent owners, external writes and maintenance. `post(reader, mode)` consumes an owned Arrow record-batch reader and returns the inserted and replaced counts and the committed snapshot ID. Pass a mode on each call:
+`ItemWriter::new` binds a native catalog, table identifier, Collection ID and caller-owned private local scratch root. Every submitted row's `collection` must equal that ID, which need not match the table name. Share one owner per physical table across callers, and exclude independent owners, external writes and maintenance. `post(reader, mode)` consumes an owned Arrow record-batch reader and returns the inserted and replaced counts and the committed snapshot ID. Pass a mode on each call:
 
 - Use `writer.post(reader, WriteMode::Upsert).await?` if IDs might recur. This is the previous `post(reader)` behavior and the default value of `WriteMode`. It inserts new Items and fully replaces matching Items.
 - Use `writer.post(reader, WriteMode::Append).await?` only when you know all IDs are new. It skips the live ID scan and counts every row as inserted. Replaying an append can leave duplicate Items visible to search. A later upsert of a duplicated ID fails with `DuplicateLiveMatch`.
@@ -91,7 +91,7 @@ async fn setup(iceberg: Arc<dyn IcebergCatalog>) -> icestac::Result<()> {
 - Records pass through the `stac` models, so a read returns what `stac` would serialize, not the original bytes. An empty `stac_extensions`, `assets` or `item_assets` comes back absent, and extent timestamps come back in UTC.
 - Every mutation rewrites the whole table in one commit against the snapshot it read. This suits thousands of records, not millions. A concurrent change fails the commit with `CommitConflict`. After `CommitUnknown`, reload before retrying.
 
-There is no update, delete or reparent yet, and Collections are not linked to Item tables: `ItemWriter` still takes the Collection ID from the table name. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs).
+There is no update, delete or reparent yet, and Collections are not linked to Item tables. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs).
 
 ## Resource limits and operational prerequisites
 

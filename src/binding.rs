@@ -14,7 +14,6 @@ use arrow_cast::{CastOptions, can_cast_types, cast_with_options};
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use arrow_select::{nullif::nullif, take::take};
-use iceberg::TableIdent;
 use iceberg::arrow::{arrow_schema_to_schema, arrow_type_to_type, schema_to_arrow_schema};
 use iceberg::spec::{PrimitiveType, Schema as IcebergSchema, Type};
 
@@ -32,7 +31,7 @@ pub(crate) struct Binding {
     id: usize,
     collection: usize,
     geometry: usize,
-    collection_name: String,
+    collection_id: String,
 }
 
 impl Binding {
@@ -75,10 +74,12 @@ impl Binding {
         Ok(())
     }
 
+    /// Bind `declared` input to the `committed` table schema. Every row must
+    /// carry `collection_id`, which need not match the table name.
     pub(crate) fn new(
         committed: &IcebergSchema,
         declared: SchemaRef,
-        table: &TableIdent,
+        collection_id: &str,
     ) -> Result<Self> {
         Self::validate_committed(committed)?;
         for field in declared.fields() {
@@ -98,7 +99,7 @@ impl Binding {
             declared,
             storage,
             columns,
-            collection_name: table.name().to_owned(),
+            collection_id: collection_id.to_owned(),
         })
     }
 
@@ -142,11 +143,11 @@ impl Binding {
             if id == Some("") {
                 return Err(invalid("id", row, "empty Item ID"));
             }
-            if collection != Some(self.collection_name.as_str()) {
+            if collection != Some(self.collection_id.as_str()) {
                 return Err(invalid(
                     "collection",
                     row,
-                    "does not match the target table name",
+                    "does not match the expected Collection ID",
                 ));
             }
         }
