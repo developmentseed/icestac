@@ -85,11 +85,35 @@ async fn setup(iceberg: Arc<dyn IcebergCatalog>) -> icestac::Result<()> {
 ```
 
 - Catalogs and Collections share one ID space. `get` and `list` return `stac::Value`.
-- The hierarchy lives only in `links`. icestac writes `self`, `root`, `parent` and `child` links as `#id=<percent-encoded id>` fragments that refer to rows of the same table, and adds both sides of a relationship in one commit. Submit records without those four relations; a record that carries one is rejected, even with an external href. Other links are stored as submitted.
+- The hierarchy lives only in `links`. icestac writes `self`, `root`, `parent` and `child` links as `#id=<percent-encoded id>` fragments that refer to rows of the same table, and adds both sides of a relationship in one commit. New records must not carry those four relations; one that does is rejected, even with an external href. Other links are stored as submitted.
 - An empty `parents` list places the record under the root. Several parents give one row with several placements.
 - A Collection's `extent` is stored unchanged. The `bbox`, `geometry`, `start_datetime` and `end_datetime` columns are query aids derived from the first bounding box and first interval only. `geometry` is null when that box crosses the antimeridian or has no area.
 - Records pass through the `stac` models, so a read returns what `stac` would serialize, not the original bytes. An empty `stac_extensions`, `assets` or `item_assets` comes back absent, and extent timestamps come back in UTC.
-- Every mutation rewrites the whole table in one commit against the snapshot it read. This suits thousands of records, not millions. A concurrent change fails the commit with `CommitConflict`. After `CommitUnknown`, reload before retrying.
+- `get` filters by ID before decoding a STAC record. `item_table` reads only `id`, `type` and `links` for the lookup. It checks the selected Collection's Iceberg link, not the rest of the hierarchy or whether another Collection claims the same table. Both lookups reject duplicate matches.
+- Mutations still read the whole table and validate the hierarchy and table ownership before and after the edit. Unchanged rows stay in Arrow. The full rewrite commits against the snapshot it read. A stale base gives `CommitConflict`.
+- After `CommitUnknown`, reload and check what changed before retrying. For example, retrying `unlink_item_table` could remove a new link that another caller added after your first attempt.
+
+### Changing records
+
+```rust
+use icestac::StacCatalog;
+use stac::Value;
+
+async fn reorganize(stac: &StacCatalog) -> icestac::Result<()> {
+    if let Some(Value::Collection(mut collection)) = stac.get("sentinel-2-l2a").await? {
+        collection.title = Some("Sentinel-2 L2A".into());
+        stac.replace_collection(collection).await?;
+    }
+    // The full list of parents, not an addition.
+    stac.set_parents("sentinel-2-l2a", &["root"]).await?;
+    stac.delete("optical").await
+}
+```
+
+- `replace_catalog` and `replace_collection` replace all metadata and all links that icestac doesn't manage. Leave the managed links out or pass them back as `get` returned them; a different one is rejected. The ID selects the record, and a Catalog can't become a Collection.
+- A replacement does not detect edits made since your `get`. If two callers edit the same record, the later one wins.
+- `set_parents` moves a record together with its descendants. The root can't move, and every other record needs at least one parent.
+- `delete` refuses the root, records with children and Collections that still link an Item table. It never cascades. Unmanaged links to the deleted record, such as `related`, are left alone.
 
 ### Item tables
 
@@ -128,7 +152,9 @@ async fn load_items(
 - Creating a table and linking it are two Iceberg changes. If the link isn't confirmed, `create_item_table` returns `ItemTableNotLinked` and keeps the empty table. Call `link_item_table` to finish. It is safe to repeat, including after `CommitUnknown`.
 - `item_table` returns `NoItemTable` for a Collection without a link and `TableNotFound` when the linked table is gone. It can't detect a table that was dropped and recreated under the same name.
 
-There is no update, delete, reparent or unlink yet. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs) and [tests/item_tables.rs](tests/item_tables.rs).
+- `unlink_item_table` removes the link and nothing else. The table and its Items stay in the Iceberg catalog, so you can link it again. To delete a Collection, unlink its table first.
+
+icestac doesn't unregister or purge Item tables; use your Iceberg catalog's tools. Only local tables on the in-memory catalog are tested. See [tests/catalog.rs](tests/catalog.rs) and [tests/item_tables.rs](tests/item_tables.rs).
 
 ## Resource limits and operational prerequisites
 

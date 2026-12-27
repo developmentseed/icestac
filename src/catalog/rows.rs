@@ -70,7 +70,7 @@ pub(super) fn encode(schema: &SchemaRef, mut rows: Vec<Object>) -> Result<Record
             }
             ("summaries" | "assets" | "item_assets", ty) => {
                 let objects = rows.iter_mut().map(|row| take(row, name, Value::is_object));
-                variant(name, ty, objects.collect())?
+                variant(name, ty, objects)?
             }
             // `content` is the last column, so every typed member is gone by now.
             _ => column(field, &mut rows)?,
@@ -138,13 +138,13 @@ fn column(field: &Field, objects: &mut [Object]) -> Result<ArrayRef> {
             let mut valid = Vec::with_capacity(objects.len());
             let mut items = Vec::new();
             for object in objects {
-                let list = match take(object, name, fits) {
-                    Some(Value::Array(list)) => Some(list),
-                    _ => None,
-                };
-                lengths.push(list.as_ref().map_or(0, Vec::len));
+                let start = items.len();
+                let list = take(object, name, fits);
                 valid.push(list.is_some());
-                items.extend(list.into_iter().flatten());
+                if let Some(Value::Array(list)) = list {
+                    items.extend(list);
+                }
+                lengths.push(items.len() - start);
             }
             let child: ArrayRef = match element.data_type() {
                 DataType::Utf8 => Arc::new(StringArray::from_iter(
@@ -178,7 +178,7 @@ fn column(field: &Field, objects: &mut [Object]) -> Result<ArrayRef> {
             let rest = objects.iter_mut().map(std::mem::take);
             // A row always has `content`. A link or provider has it only for extras.
             let rest = rest.map(|rest| (!field.is_nullable() || !rest.is_empty()).then_some(rest));
-            variant(name, ty, rest.map(|rest| rest.map(Value::Object)).collect())
+            variant(name, ty, rest.map(|rest| rest.map(Value::Object)))
         }
         other => Err(unsupported(name, other)),
     }
@@ -200,13 +200,16 @@ fn is_structs(fields: &Fields, value: &Value) -> bool {
 }
 
 /// Encode JSON values as unshredded VARIANT in the committed storage type.
-fn variant(name: &str, ty: &DataType, values: Vec<Option<Value>>) -> Result<ArrayRef> {
+fn variant(
+    name: &str,
+    ty: &DataType,
+    values: impl Iterator<Item = Option<Value>>,
+) -> Result<ArrayRef> {
     let json = values
-        .iter()
         .map(|value| value.as_ref().map(serde_json::to_string).transpose())
-        .collect::<serde_json::Result<Vec<_>>>()
+        .collect::<serde_json::Result<StringArray>>()
         .map_err(json_failure(name))?;
-    let json: ArrayRef = Arc::new(StringArray::from(json));
+    let json: ArrayRef = Arc::new(json);
     let variant: ArrayRef = json_to_variant(&json).map_err(arrow_failure(name))?.into();
     cast(&variant, ty).map_err(arrow_failure(name))
 }
@@ -221,8 +224,13 @@ fn values(name: &str, column: &ArrayRef) -> Result<Vec<Option<Value>>> {
             .collect()),
         DataType::List(_) => {
             let list = column.as_list::<i32>();
-            let child = list.values();
-            // Decode the flattened child once, then slice it per row by offset.
+            // A single edited row may share its child buffers with the entire batch.
+            let offsets = list.value_offsets();
+            let start = offsets[0] as usize;
+            let child = list
+                .values()
+                .slice(start, offsets[list.len()] as usize - start);
+            // Decode only this slice, then split the flattened values by row.
             let mut items: Vec<Value> = match child.data_type() {
                 DataType::Struct(fields) => {
                     let children = child.as_struct();
@@ -237,19 +245,16 @@ fn values(name: &str, column: &ArrayRef) -> Result<Vec<Option<Value>>> {
                     let objects = assemble(child.len(), members);
                     objects.into_iter().map(Value::Object).collect()
                 }
-                _ => values(name, child)?
+                _ => values(name, &child)?
                     .into_iter()
                     .map(Option::unwrap_or_default)
                     .collect(),
             };
-            // Offsets index the whole child array, also for a sliced list.
-            let offsets = list.value_offsets();
-            items.truncate(offsets[list.len()] as usize);
             // Walk rows backwards so each `split_off` takes that row's tail.
             let mut rows: Vec<Option<Value>> = (0..list.len())
                 .rev()
                 .map(|row| {
-                    let row_items = items.split_off(offsets[row] as usize);
+                    let row_items = items.split_off(offsets[row] as usize - start);
                     list.is_valid(row).then_some(Value::Array(row_items))
                 })
                 .collect();
@@ -269,10 +274,10 @@ fn values(name: &str, column: &ArrayRef) -> Result<Vec<Option<Value>>> {
 /// A member of `content` never replaces one that came from a typed column.
 fn assemble(rows: usize, members: Vec<(&str, Vec<Option<Value>>)>) -> Vec<Object> {
     let mut objects = vec![Object::new(); rows];
-    let mut extras = None;
+    let mut extras = Vec::new();
     for (name, column) in members {
         if name == CONTENT {
-            extras = Some(column);
+            extras = column;
             continue;
         }
         for (object, value) in objects.iter_mut().zip(column) {
@@ -281,7 +286,7 @@ fn assemble(rows: usize, members: Vec<(&str, Vec<Option<Value>>)>) -> Vec<Object
             }
         }
     }
-    for (object, extra) in objects.iter_mut().zip(extras.into_iter().flatten()) {
+    for (object, extra) in objects.iter_mut().zip(extras) {
         if let Some(Value::Object(extra)) = extra {
             for (key, value) in extra {
                 object.entry(key).or_insert(value);

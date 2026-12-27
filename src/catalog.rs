@@ -1,9 +1,9 @@
 //! STAC Catalogs and Collections stored as rows of one Iceberg table.
 
+use arrow_array::RecordBatch;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use futures::TryStreamExt;
 use iceberg::arrow::{ArrowReaderOptions, schema_to_arrow_schema};
@@ -29,8 +29,12 @@ use crate::writer::check_item_table;
 use crate::writer::guard::{Action, publish};
 use crate::{Error, Result};
 
+use self::graph::validate;
+
+mod graph;
 mod rows;
 mod schema;
+mod stored;
 
 /// Media type that marks an `items` link to a Collection's Iceberg table.
 const ICEBERG_ITEMS: &str = "application/x-apache-iceberg";
@@ -42,7 +46,7 @@ const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// A STAC catalog tree stored in one Iceberg table.
+/// A STAC hierarchy stored in one Iceberg table.
 ///
 /// The table holds one row per STAC Catalog or Collection. Both types share
 /// one ID space. The hierarchy lives only in each record's `links`: every
@@ -56,11 +60,10 @@ const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
 /// no two Collections may share it. The link is an `items` link with the type
 /// `application/x-apache-iceberg` and the href `./<table name>`.
 ///
-/// Every mutation reads the whole table, checks the resulting hierarchy and
-/// replaces the table's data in one Iceberg commit against the snapshot it
-/// read. A concurrent change makes the commit fail with
-/// [`Error::CommitConflict`] rather than being overwritten. After
-/// [`Error::CommitUnknown`], reload before deciding whether to retry.
+/// Lookups filter by ID without checking unrelated records. Mutations validate the
+/// hierarchy and rewrite the records in one commit against that snapshot.
+/// A stale base gives [`Error::CommitConflict`]. After [`Error::CommitUnknown`],
+/// reload before deciding whether to retry.
 ///
 /// Records round trip through the `stac` models, so a value read back equals
 /// the submitted one after `stac` normalization plus the managed links.
@@ -87,7 +90,7 @@ impl StacCatalog {
         let mut root = Record::Catalog(root);
         root.check()?;
         let own = fragment(root.id());
-        root.links_mut()
+        root.links_mut()?
             .splice(0..0, [Link::new(&own, "self"), Link::new(&own, "root")]);
 
         let namespace = self.table.namespace();
@@ -109,9 +112,7 @@ impl StacCatalog {
         if !self.read(&table).await?.is_empty() {
             return Err(Error::CatalogInitialized(self.table.clone()));
         }
-        let records = vec![root];
-        validate(&self.table, &records)?;
-        self.commit(&table, &records).await
+        self.commit(&table, &[root]).await
     }
 
     /// Add a Catalog under `parents`, or under the root if `parents` is empty.
@@ -134,12 +135,127 @@ impl StacCatalog {
         self.create(Record::Collection(collection), parents).await
     }
 
+    /// Replace the metadata of the stored Catalog that has the same ID.
+    ///
+    /// The submitted record replaces every field and every link that icestac
+    /// does not manage. The stored managed links stay. The submission may
+    /// leave them out or repeat them unchanged, so a record returned by
+    /// [`StacCatalog::get`] can be edited and passed back. A managed link that
+    /// differs from the stored ones is an error: use
+    /// [`StacCatalog::set_parents`] to move a record.
+    ///
+    /// This does not detect a metadata change made between your `get` and
+    /// this call. The later replacement wins.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RecordNotFound`] if there is no such record and
+    /// [`Error::InvalidChange`] if it is a Collection or a managed link differs.
+    pub async fn replace_catalog(&self, catalog: Catalog) -> Result<()> {
+        self.replace(Record::Catalog(catalog)).await
+    }
+
+    /// Replace the metadata of the stored Collection that has the same ID.
+    ///
+    /// This works like [`StacCatalog::replace_catalog`]. It also keeps the link
+    /// to the Item table and derives the extent columns again.
+    pub async fn replace_collection(&self, collection: Collection) -> Result<()> {
+        self.replace(Record::Collection(collection)).await
+    }
+
+    /// Make `parents` the complete list of parents of the record `id`.
+    ///
+    /// Both sides of every added and removed relationship change in one commit.
+    /// Descendants move with the record. Passing the current list in the same
+    /// order commits nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidChange`] if `parents` is empty or `id` is the root,
+    /// [`Error::RecordNotFound`] or [`Error::ParentNotFound`] for unknown IDs,
+    /// and [`Error::CatalogGraph`] if the record would become its own ancestor.
+    pub async fn set_parents(&self, id: &str, parents: &[&str]) -> Result<()> {
+        let (table, mut records, root) = self.snapshot().await?;
+        let refused = |reason| {
+            Err(Error::InvalidChange {
+                id: id.to_owned(),
+                reason,
+            })
+        };
+        if id == root {
+            return refused("the root Catalog cannot have a parent");
+        }
+        if parents.is_empty() {
+            return refused("every record except the root needs a parent");
+        }
+        let position = find_record(&records, id)?;
+        let current: Vec<String> = records[position]
+            .links()
+            .iter()
+            .filter(|link| link.rel == "parent")
+            .filter_map(target)
+            .collect();
+        if current == parents {
+            return Ok(());
+        }
+
+        let placed = place(&mut records, id, parents, &current)?;
+        for record in &mut records {
+            if !parents.contains(&record.id()) {
+                record.remove_child(id)?;
+            }
+        }
+        let links = records[position].links_mut()?;
+        let first = links
+            .iter()
+            .position(|link| link.rel == "parent")
+            .expect("a validated record other than the root has a parent");
+        links.retain(|link| link.rel != "parent");
+        links.splice(first..first, placed);
+        self.commit(&table, &records).await
+    }
+
+    /// Delete the Catalog or Collection `id` and its parents' links to it.
+    ///
+    /// Nothing cascades: move or delete the children first. A Collection must
+    /// not link an Item table, so call [`StacCatalog::unlink_item_table`]
+    /// first. Other records' unmanaged links to `id`, such as `related`, are
+    /// left alone.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RecordNotFound`] if there is no such record.
+    /// [`Error::InvalidChange`] if it is the root, has children or links an
+    /// Item table.
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        let (table, mut records, root) = self.snapshot().await?;
+        let position = find_record(&records, id)?;
+        let links = records[position].links();
+        let reason = if id == root {
+            "the root Catalog cannot be deleted"
+        } else if links.iter().any(|link| link.rel == "child") {
+            "it still has children"
+        } else if links.iter().any(is_item_link) {
+            "it still links an Item table"
+        } else {
+            records.remove(position);
+            for record in &mut records {
+                record.remove_child(id)?;
+            }
+            return self.commit(&table, &records).await;
+        };
+        Err(Error::InvalidChange {
+            id: id.to_owned(),
+            reason,
+        })
+    }
+
     /// Return the Catalog or Collection with this ID, if there is one.
     pub async fn get(&self, id: &str) -> Result<Option<Value>> {
-        let table = self.load().await?;
-        let records = self.read(&table).await?;
-        let found = records.into_iter().find(|record| record.id() == id);
-        Ok(found.map(Record::into_value))
+        let Some(batch) = self.lookup(id, false).await? else {
+            return Ok(None);
+        };
+        Ok(Some(stored::decode_one(&batch)?.into_value()))
     }
 
     /// Return every Catalog and Collection in the table's current snapshot.
@@ -169,14 +285,13 @@ impl StacCatalog {
     ) -> Result<Table> {
         // Check everything we can before the first change.
         Binding::validate_committed(&schema)?;
-        let records = self.read(&self.load().await?).await?;
-        validate(&self.table, &records)?;
+        let (_, records, _) = self.snapshot().await?;
         let invalid = |reason: &str| Error::InvalidItemTable {
             collection: collection_id.to_owned(),
             table: table_name.to_owned(),
             reason: reason.to_owned(),
         };
-        if claim(&records, collection_id, table_name)? {
+        if claim(&records, collection_id, table_name)?.is_none() {
             return Err(invalid("the Collection already links this table"));
         }
         let namespace = self.table.namespace();
@@ -210,19 +325,15 @@ impl StacCatalog {
     /// value is `collection_id`. That check covers the snapshot it read: don't
     /// let anything write to the table while linking it.
     ///
-    /// Repeating a link that already exists returns the table without checking
-    /// it again or committing, so this is safe to retry after
-    /// [`Error::CommitUnknown`].
+    /// Repeating an existing link returns the table without rechecking or committing.
     pub async fn link_item_table(&self, collection_id: &str, table_name: &str) -> Result<Table> {
-        let table = self.load().await?;
-        let mut records = self.read(&table).await?;
-        validate(&self.table, &records)?;
-        let linked = claim(&records, collection_id, table_name)?;
+        let (table, mut records, _) = self.snapshot().await?;
+        let position = claim(&records, collection_id, table_name)?;
         let ident = TableIdent::new(self.table.namespace().clone(), table_name.to_owned());
         let items = self.load_table(&ident).await?;
-        if linked {
+        let Some(position) = position else {
             return Ok(items);
-        }
+        };
 
         check_item_table(&items).await?;
         if items.metadata().current_snapshot().is_some() {
@@ -244,13 +355,8 @@ impl StacCatalog {
             }
         }
 
-        let collection = records
-            .iter_mut()
-            .find(|record| record.id() == collection_id)
-            .expect("`claim` found this Collection");
         let link = Link::new(format!("./{table_name}"), "items");
-        collection.add_managed(link.r#type(Some(ICEBERG_ITEMS.to_owned())));
-        validate(&self.table, &records)?;
+        records[position].add_managed(link.r#type(Some(ICEBERG_ITEMS.to_owned())))?;
         self.commit(&table, &records).await?;
         Ok(items)
     }
@@ -265,59 +371,121 @@ impl StacCatalog {
     /// [`Error::CollectionNotFound`] if there is no such Collection,
     /// [`Error::NoItemTable`] if it has no link, and [`Error::TableNotFound`]
     /// naming the Item table if the link is broken.
+    ///
+    /// The lookup checks the selected Collection's Iceberg link, not the rest
+    /// of the hierarchy or other Collections' table ownership.
     pub async fn item_table(&self, collection_id: &str) -> Result<Table> {
-        let records = self.read(&self.load().await?).await?;
-        validate(&self.table, &records)?;
-        let name = find_collection(&records, collection_id)?
-            .links
-            .iter()
-            .find_map(item_table_name)
+        let batch = self
+            .lookup(collection_id, true)
+            .await?
+            .ok_or_else(|| Error::CollectionNotFound(collection_id.to_owned()))?;
+        let record = Record::stored(Arc::new(batch), 0)?;
+        if !record.is_collection() {
+            return Err(Error::CollectionNotFound(collection_id.to_owned()));
+        }
+        let name = graph::checked_item_table(&self.table, &record)?
             .ok_or_else(|| Error::NoItemTable(collection_id.to_owned()))?;
         let ident = TableIdent::new(self.table.namespace().clone(), name.to_owned());
         self.load_table(&ident).await
     }
 
+    /// Remove the link from the Collection `collection_id` to its Item table.
+    ///
+    /// Only the link goes. The Iceberg table stays registered with all its
+    /// Items, and [`StacCatalog::link_item_table`] can link it again. The table
+    /// doesn't have to exist, so this also clears a broken link. An
+    /// [`ItemWriter`](crate::ItemWriter) that is already open keeps working.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CollectionNotFound`] if there is no such Collection and
+    /// [`Error::NoItemTable`] if it has no link.
+    pub async fn unlink_item_table(&self, collection_id: &str) -> Result<()> {
+        let (table, mut records, _) = self.snapshot().await?;
+        let position = find_collection(&records, collection_id)?;
+        let links = records[position].links_mut()?;
+        let index = links
+            .iter()
+            .position(is_item_link)
+            .ok_or_else(|| Error::NoItemTable(collection_id.to_owned()))?;
+        links.remove(index);
+        self.commit(&table, &records).await
+    }
+
     async fn create(&self, mut record: Record, parents: &[&str]) -> Result<()> {
         record.check()?;
-        let table = self.load().await?;
-        let mut records = self.read(&table).await?;
-        // Checking the stored hierarchy first also finds the root.
-        let root = validate(&self.table, &records)?.to_owned();
+        let (table, mut records, root) = self.snapshot().await?;
         let id = record.id().to_owned();
         if records.iter().any(|stored| stored.id() == id) {
             return Err(Error::DuplicateRecordId(id));
         }
 
+        let default = [root.as_str()];
         let parents = if parents.is_empty() {
-            vec![root.as_str()]
+            &default
         } else {
-            parents.to_vec()
+            parents
         };
         let mut managed = vec![
             Link::new(fragment(&id), "self"),
             Link::new(fragment(&root), "root"),
         ];
-        for (position, parent) in parents.iter().enumerate() {
-            if parents[..position].contains(parent) {
-                return Err(Error::InvalidRecord {
-                    id,
-                    reason: "a parent is listed more than once",
-                });
-            }
-            let Some(stored) = records.iter_mut().find(|stored| stored.id() == *parent) else {
-                return Err(Error::ParentNotFound {
-                    id,
-                    parent: (*parent).to_owned(),
-                });
-            };
-            stored.add_managed(Link::new(fragment(&id), "child"));
-            managed.push(Link::new(fragment(parent), "parent"));
-        }
-        record.links_mut().splice(0..0, managed);
+        managed.extend(place(&mut records, &id, parents, &[])?);
+        record.links_mut()?.splice(0..0, managed);
         records.push(record);
-
-        validate(&self.table, &records)?;
         self.commit(&table, &records).await
+    }
+
+    async fn replace(&self, mut record: Record) -> Result<()> {
+        let (table, mut records, _) = self.snapshot().await?;
+        let position = find_record(&records, record.id())?;
+        records[position].materialize()?;
+        let stored = &records[position];
+        let refused = |reason| {
+            Err(Error::InvalidChange {
+                id: stored.id().to_owned(),
+                reason,
+            })
+        };
+        if stored.is_collection() != record.is_collection() {
+            return refused("a Catalog cannot become a Collection, or the reverse");
+        }
+        if record
+            .links()
+            .iter()
+            .any(|link| is_managed(link) && !stored.links().contains(link))
+        {
+            return refused(
+                "a submitted `self`, `root`, `parent`, `child` or Iceberg `items` link differs from the stored ones",
+            );
+        }
+        record.links_mut()?.retain(|link| !is_managed(link));
+        record.check()?;
+        let kept = records[position].links_mut()?.drain(..).filter(is_managed);
+        record.links_mut()?.splice(0..0, kept);
+        records[position] = record;
+        self.commit(&table, &records).await
+    }
+
+    /// Keep the validated hierarchy and its exact commit base together.
+    async fn snapshot(&self) -> Result<(Table, Vec<Record>, String)> {
+        let table = self.load().await?;
+        let mut records = Vec::new();
+        if table.metadata().current_snapshot().is_some() {
+            let mut batches = table
+                .scan()
+                .build()?
+                .to_arrow(ArrowReaderOptions::builder().build())
+                .await?;
+            while let Some(batch) = batches.try_next().await? {
+                let batch = Arc::new(batch);
+                for index in 0..batch.num_rows() {
+                    records.push(Record::stored(batch.clone(), index)?);
+                }
+            }
+        }
+        let root = validate(&self.table, &records)?.to_owned();
+        Ok((table, records, root))
     }
 
     async fn load(&self) -> Result<Table> {
@@ -346,16 +514,14 @@ impl StacCatalog {
             return Ok(Vec::new());
         }
         let arrow = Arc::new(schema_to_arrow_schema(table.current_schema_ref().as_ref())?);
-        let batches: Vec<RecordBatch> = table
+        let mut batches = table
             .scan()
             .build()?
             .to_arrow(ArrowReaderOptions::builder().build())
-            .await?
-            .try_collect()
             .await?;
         let mut records = Vec::new();
-        for batch in &batches {
-            for row in rows::decode(&arrow, batch)? {
+        while let Some(batch) = batches.try_next().await? {
+            for row in rows::decode(&arrow, &batch)? {
                 records.push(Record::from_row(row)?);
             }
         }
@@ -365,10 +531,16 @@ impl StacCatalog {
     /// Write `records` to one new data file and swap it for every live file of
     /// `table` in a single commit that fails if the table has changed.
     async fn commit(&self, table: &Table, records: &[Record]) -> Result<()> {
+        validate(&self.table, records)?;
         let schema = table.current_schema_ref();
         let arrow = Arc::new(schema_to_arrow_schema(schema.as_ref())?);
-        let rows = records.iter().map(Record::to_row).collect::<Result<_>>()?;
-        let batch = rows::encode(&arrow, rows)?;
+        let batch = stored::rewrite(&arrow, records)?;
+        self.overwrite(table, batch).await
+    }
+
+    /// Stage the complete snapshot and clean up only a known failed publication.
+    async fn overwrite(&self, table: &Table, batch: RecordBatch) -> Result<()> {
+        let schema = table.current_schema_ref();
         let removals = self.live_files(table).await?;
 
         let properties = table.metadata().table_properties();
@@ -445,160 +617,26 @@ impl StacCatalog {
     }
 }
 
-/// Check the rules that span records and return the root Catalog's ID.
-///
-/// Requires unique IDs, one `self` and one `root` link per record, a single
-/// parentless record that is a Catalog, reciprocal parent/child links
-/// between existing records, and a hierarchy without cycles in which the
-/// root reaches every record. An Iceberg `items` link must be `./<table>` on a
-/// Collection, with at most one per Collection and per table.
-fn validate<'a>(table: &TableIdent, records: &'a [Record]) -> Result<&'a str> {
-    struct Node<'a> {
-        record: &'a Record,
-        root: String,
-        parents: Vec<String>,
-        children: Vec<String>,
-    }
-    let graph = |reason: String| Error::CatalogGraph {
-        table: table.clone(),
-        reason,
-    };
-
-    let mut nodes: HashMap<&str, Node> = HashMap::new();
-    let mut owners: HashMap<&str, &str> = HashMap::new();
-    for record in records {
-        let id = record.id();
-        let mut item_links = record.links().iter().filter(|link| is_item_link(link));
-        if let Some(link) = item_links.next() {
-            if !matches!(record, Record::Collection(_)) || item_links.next().is_some() {
-                return Err(graph(format!(
-                    "`{id}` has an Iceberg `items` link; only a Collection may, and only one"
-                )));
-            }
-            let name = item_table_name(link).ok_or_else(|| {
-                graph(format!(
-                    "`{id}` has an Iceberg `items` link to `{}`, not `./<table>`",
-                    link.href
-                ))
-            })?;
-            if let Some(other) = owners.insert(name, id) {
-                return Err(graph(format!(
-                    "`{other}` and `{id}` both link Item table `{name}`"
-                )));
-            }
-        }
-        let (mut selves, mut roots) = (0, Vec::new());
-        let (mut parents, mut children) = (Vec::new(), Vec::new());
-        for link in record.links() {
-            let rel = link.rel.as_str();
-            if !matches!(rel, "self" | "root" | "parent" | "child") {
-                continue;
-            }
-            let target = target(link).ok_or_else(|| {
-                graph(format!(
-                    "`{id}` has a `{rel}` link that is not an `#id=` fragment"
-                ))
-            })?;
-            match rel {
-                "self" if target == id => selves += 1,
-                "self" => return Err(graph(format!("`{id}` has a `self` link to `{target}`"))),
-                "root" => roots.push(target),
-                "parent" => parents.push(target),
-                _ => children.push(target),
-            }
-        }
-        if selves != 1 || roots.len() != 1 {
-            return Err(graph(format!(
-                "`{id}` needs exactly one `self` and one `root` link"
-            )));
-        }
-        let root = roots.remove(0);
-        let node = Node {
-            record,
-            root,
-            parents,
-            children,
-        };
-        if nodes.insert(id, node).is_some() {
-            return Err(graph(format!("ID `{id}` occurs more than once")));
-        }
-    }
-
-    let mut parentless = nodes.values().filter(|node| node.parents.is_empty());
-    let root = match (parentless.next(), parentless.next()) {
-        (Some(node), None) if matches!(node.record, Record::Catalog(_)) => node.record.id(),
-        _ => {
-            return Err(graph(
-                "expected exactly one record without a parent, the root Catalog".into(),
-            ));
-        }
-    };
-    for (id, node) in &nodes {
-        if node.root != root {
-            return Err(graph(format!(
-                "`{id}` has a `root` link to `{}`, not `{root}`",
-                node.root
-            )));
-        }
-        for (targets, rel) in [(&node.parents, "parent"), (&node.children, "child")] {
-            for (position, target) in targets.iter().enumerate() {
-                let other = nodes.get(target.as_str()).ok_or_else(|| {
-                    graph(format!("`{id}` has a `{rel}` link to missing `{target}`"))
-                })?;
-                let back = if rel == "parent" {
-                    &other.children
-                } else {
-                    &other.parents
-                };
-                let reciprocal = back.iter().any(|back| back == id);
-                if target == id || targets[..position].contains(target) || !reciprocal {
-                    return Err(graph(format!(
-                        "`{id}` and `{target}` need one reciprocal pair of `parent` and `child` links"
-                    )));
-                }
-            }
-        }
-    }
-
-    // Depth-first walk over `child` links. `false` marks a record on the
-    // current path, so meeting one again is a cycle. `true` marks a
-    // finished record, which a second placement may reach again.
-    let mut finished = HashMap::from([(root, false)]);
-    let mut path = vec![(root, 0)];
-    while let Some(&(id, next)) = path.last() {
-        let Some(child) = nodes[id].children.get(next) else {
-            finished.insert(id, true);
-            path.pop();
-            continue;
-        };
-        path.last_mut().expect("path is not empty").1 += 1;
-        match finished.get(child.as_str()) {
-            Some(true) => {}
-            Some(false) => return Err(graph(format!("cycle through `{child}`"))),
-            None => {
-                finished.insert(child, false);
-                path.push((child, 0));
-            }
-        }
-    }
-    if let Some(id) = nodes.keys().find(|id| !finished.contains_key(*id)) {
-        return Err(graph(format!("`{id}` is not reachable from `{root}`")));
-    }
-    Ok(root)
-}
-
-/// One row of the table as its `stac` model.
+/// Submitted or edited STAC model, or a reference to an unchanged Arrow row.
 // Same unboxed shape as `stac::Value`, which the public API returns.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum Record {
     Catalog(Catalog),
     Collection(Collection),
+    Stored {
+        batch: Arc<RecordBatch>,
+        index: usize,
+        id: String,
+        collection: bool,
+        links: Vec<Link>,
+    },
 }
 
 impl Record {
     fn id(&self) -> &str {
         match self {
+            Self::Stored { id, .. } => id,
             Self::Catalog(catalog) => &catalog.id,
             Self::Collection(collection) => &collection.id,
         }
@@ -606,31 +644,52 @@ impl Record {
 
     fn links(&self) -> &[Link] {
         match self {
+            Self::Stored { links, .. } => links,
             Self::Catalog(catalog) => &catalog.links,
             Self::Collection(collection) => &collection.links,
         }
     }
 
-    fn links_mut(&mut self) -> &mut Vec<Link> {
-        match self {
+    fn links_mut(&mut self) -> Result<&mut Vec<Link>> {
+        self.materialize()?;
+        Ok(match self {
             Self::Catalog(catalog) => &mut catalog.links,
             Self::Collection(collection) => &mut collection.links,
-        }
+            Self::Stored { .. } => unreachable!("materialized above"),
+        })
+    }
+
+    fn item_table(&self) -> Option<&str> {
+        self.links().iter().find_map(item_table_name)
     }
 
     /// Add a managed link after the others, ahead of the producer's own links.
-    fn add_managed(&mut self, link: Link) {
-        let links = self.links_mut();
+    fn add_managed(&mut self, link: Link) -> Result<()> {
+        let links = self.links_mut()?;
         let after_managed = links
             .iter()
             .rposition(is_managed)
             .map_or(0, |last| last + 1);
         links.insert(after_managed, link);
+        Ok(())
+    }
+
+    /// Drop this record's `child` link to `id`, if it has one.
+    fn remove_child(&mut self, id: &str) -> Result<()> {
+        if let Some(index) = self
+            .links()
+            .iter()
+            .position(|link| link.rel == "child" && target(link).as_deref() == Some(id))
+        {
+            self.links_mut()?.remove(index);
+        }
+        Ok(())
     }
 
     /// Check a submitted record on its own, before looking at the table.
     fn check(&self) -> Result<()> {
         let (description, license) = match self {
+            Self::Stored { .. } => unreachable!("only submitted records are checked"),
             Self::Catalog(catalog) => (&catalog.description, None),
             Self::Collection(collection) => (&collection.description, Some(&collection.license)),
         };
@@ -653,6 +712,7 @@ impl Record {
 
     fn to_row(&self) -> Result<rows::Object> {
         let json = match self {
+            Self::Stored { .. } => unreachable!("unchanged rows stay in Arrow"),
             Self::Catalog(catalog) => serde_json::to_value(catalog),
             Self::Collection(collection) => serde_json::to_value(collection),
         };
@@ -679,6 +739,7 @@ impl Record {
 
     fn into_value(self) -> Value {
         match self {
+            Self::Stored { .. } => unreachable!("only decoded records are returned"),
             Self::Catalog(catalog) => Value::Catalog(catalog),
             Self::Collection(collection) => Value::Collection(collection),
         }
@@ -726,19 +787,53 @@ fn is_table_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && name.bytes().all(unreserved)
 }
 
-fn find_collection<'a>(records: &'a [Record], id: &str) -> Result<&'a Collection> {
+/// The position of the record `id` in `records`.
+fn find_record(records: &[Record], id: &str) -> Result<usize> {
     records
         .iter()
-        .find_map(|record| match record {
-            Record::Collection(collection) if collection.id == id => Some(collection),
-            _ => None,
-        })
+        .position(|record| record.id() == id)
+        .ok_or_else(|| Error::RecordNotFound(id.to_owned()))
+}
+
+/// Add a `child` link for `id` to each of `parents` that is not in `current`,
+/// and return the matching `parent` links for all of `parents`.
+fn place(
+    records: &mut [Record],
+    id: &str,
+    parents: &[&str],
+    current: &[String],
+) -> Result<Vec<Link>> {
+    let mut links = Vec::new();
+    for (position, parent) in parents.iter().enumerate() {
+        if parents[..position].contains(parent) {
+            return Err(Error::InvalidRecord {
+                id: id.to_owned(),
+                reason: "a parent is listed more than once",
+            });
+        }
+        let Some(stored) = records.iter_mut().find(|stored| stored.id() == *parent) else {
+            return Err(Error::ParentNotFound {
+                id: id.to_owned(),
+                parent: (*parent).to_owned(),
+            });
+        };
+        if !current.iter().any(|current| current == parent) {
+            stored.add_managed(Link::new(fragment(id), "child"))?;
+        }
+        links.push(Link::new(fragment(parent), "parent"));
+    }
+    Ok(links)
+}
+
+fn find_collection(records: &[Record], id: &str) -> Result<usize> {
+    records
+        .iter()
+        .position(|r| r.is_collection() && r.id() == id)
         .ok_or_else(|| Error::CollectionNotFound(id.to_owned()))
 }
 
-/// Check that the Collection `id` may link the Item table `name`, given
-/// validated `records`. Returns whether it already does.
-fn claim(records: &[Record], id: &str, name: &str) -> Result<bool> {
+/// Return the position to link, or `None` if the link already exists.
+fn claim(records: &[Record], id: &str, name: &str) -> Result<Option<usize>> {
     let invalid = |reason: String| Error::InvalidItemTable {
         collection: id.to_owned(),
         table: name.to_owned(),
@@ -749,27 +844,20 @@ fn claim(records: &[Record], id: &str, name: &str) -> Result<bool> {
             "a table name may only use ASCII letters, digits, `-`, `.`, `_` and `~`, and cannot be `.` or `..`".into(),
         ));
     }
-    let linked = find_collection(records, id)?
-        .links
-        .iter()
-        .find_map(item_table_name);
-    if let Some(linked) = linked {
+    let position = find_collection(records, id)?;
+    if let Some(linked) = records[position].item_table() {
         return if linked == name {
-            Ok(true)
+            Ok(None)
         } else {
             Err(invalid(format!("the Collection already links `{linked}`")))
         };
     }
-    let owner = records.iter().find(|record| {
-        record
-            .links()
-            .iter()
-            .filter_map(item_table_name)
-            .any(|table| table == name)
-    });
+    let owner = records
+        .iter()
+        .find(|record| record.item_table() == Some(name));
     match owner {
         Some(owner) => Err(invalid(format!("`{}` already links it", owner.id()))),
-        None => Ok(false),
+        None => Ok(Some(position)),
     }
 }
 

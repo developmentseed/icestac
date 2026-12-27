@@ -136,6 +136,36 @@ fn sentinel() -> Collection {
 }
 
 #[tokio::test]
+async fn edits_and_arrow_passthrough_preserve_nested_metadata() {
+    let fixture = Fixture::new().await;
+    let stac = fixture.stac();
+    stac.init(Catalog::new("root", "Root")).await.unwrap();
+    stac.create_catalog(Catalog::new("group", "Group"), &[])
+        .await
+        .unwrap();
+    let collection = sentinel();
+    let id = &collection.id;
+    stac.create_collection(collection.clone(), &[])
+        .await
+        .unwrap();
+    let before = serde_json::to_value(stac.get(id).await.unwrap().unwrap()).unwrap();
+    // The Collection is untouched, then edited as a parent at a nonzero offset.
+    stac.create_collection(Collection::new("other", "Other"), &["group"])
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(stac.get(id).await.unwrap().unwrap()).unwrap(),
+        before
+    );
+    stac.set_parents("other", &[id]).await.unwrap();
+    stac.delete("other").await.unwrap();
+    assert_eq!(
+        serde_json::to_value(stac.get(id).await.unwrap().unwrap()).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn records_round_trip_with_managed_links() {
     let fixture = Fixture::new().await;
     let stac = fixture.stac();
@@ -385,4 +415,200 @@ async fn invalid_requests_leave_the_table_unchanged() {
             pair("child", "#id=taken"),
         ]
     );
+}
+
+/// The rule reported by an `InvalidChange` error.
+fn refused(result: icestac::Result<()>) -> &'static str {
+    match result {
+        Err(Error::InvalidChange { reason, .. }) => reason,
+        other => panic!("expected InvalidChange, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn replacing_metadata_keeps_managed_links() {
+    let fixture = Fixture::new().await;
+    let stac = fixture.stac();
+    stac.init(Catalog::new("root", "Root")).await.unwrap();
+    stac.create_catalog(Catalog::new("optical", "Optical"), &[])
+        .await
+        .unwrap();
+    stac.create_collection(sentinel(), &["optical"])
+        .await
+        .unwrap();
+
+    // Edit what `get` returned and pass it back, managed links included.
+    let Some(Value::Collection(mut edited)) = stac.get("sentinel-2-l2a").await.unwrap() else {
+        panic!("expected the Collection");
+    };
+    edited.title = None;
+    edited.extent.spatial.bbox = vec![Bbox::TwoDimensional([1.0, 2.0, 3.0, 4.0])];
+    edited.links.retain(|link| link.rel != "search");
+    edited
+        .links
+        .push(Link::new("https://example.org/license", "license"));
+    stac.replace_collection(edited.clone()).await.unwrap();
+    assert_eq!(
+        stac.get("sentinel-2-l2a").await.unwrap(),
+        Some(Value::Collection(edited.clone()))
+    );
+    let batches = fixture.scan(&["id", "bbox"]).await;
+    let xmin = batches[0].column(1).as_struct().column_by_name("xmin");
+    assert_eq!(xmin.unwrap().as_primitive::<Float64Type>().value(2), 1.0);
+
+    // Leaving the managed links out gives the same result, on the root too.
+    let mut bare = edited.clone();
+    bare.links.retain(|link| !link.href.starts_with("#id="));
+    stac.replace_collection(bare).await.unwrap();
+    assert_eq!(
+        stac.get("sentinel-2-l2a").await.unwrap(),
+        Some(Value::Collection(edited.clone()))
+    );
+    stac.replace_catalog(Catalog::new("root", "New description"))
+        .await
+        .unwrap();
+    let Some(Value::Catalog(root)) = stac.get("root").await.unwrap() else {
+        panic!("expected the root");
+    };
+    assert_eq!(root.description, "New description");
+    assert_eq!(
+        rels(&Value::Catalog(root)),
+        [
+            pair("self", "#id=root"),
+            pair("root", "#id=root"),
+            pair("child", "#id=optical"),
+        ]
+    );
+
+    let before = stac.list().await.unwrap();
+    let mut moved = edited.clone();
+    moved.links.push(link("root", "parent"));
+    assert!(refused(stac.replace_collection(moved).await).contains("differs"));
+    let mut claims = edited.clone();
+    claims
+        .links
+        .push(Link::new("./items", "items").r#type(Some("application/x-apache-iceberg".into())));
+    assert!(refused(stac.replace_collection(claims).await).contains("differs"));
+    let retyped = Catalog::new("sentinel-2-l2a", "Now a Catalog");
+    assert!(refused(stac.replace_catalog(retyped).await).contains("cannot become"));
+    edited.license = String::new();
+    assert!(matches!(
+        stac.replace_collection(edited).await,
+        Err(Error::InvalidRecord { .. })
+    ));
+    assert!(matches!(
+        stac.replace_catalog(Catalog::new("missing", "Nowhere")).await,
+        Err(Error::RecordNotFound(id)) if id == "missing"
+    ));
+    assert_eq!(stac.list().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn moving_a_record_updates_both_sides() {
+    let fixture = Fixture::new().await;
+    let stac = fixture.stac();
+    stac.init(Catalog::new("root", "Root")).await.unwrap();
+    for (id, parent) in [("a", "root"), ("b", "root"), ("c", "root"), ("leaf", "a")] {
+        stac.create_catalog(Catalog::new(id, "Catalog"), &[parent])
+            .await
+            .unwrap();
+    }
+    let links = |id: &'static str, rel: &'static str| {
+        let stac = stac.clone();
+        async move {
+            let record = stac.get(id).await.unwrap().unwrap();
+            let links = rels(&record).into_iter();
+            links
+                .filter(|link| link.0 == rel)
+                .map(|link| link.1)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Keep one parent and add another, then drop the first.
+    stac.set_parents("leaf", &["b", "a"]).await.unwrap();
+    assert_eq!(links("leaf", "parent").await, ["#id=b", "#id=a"]);
+    assert_eq!(links("a", "child").await, ["#id=leaf"]);
+    assert_eq!(links("b", "child").await, ["#id=leaf"]);
+    stac.set_parents("leaf", &["b"]).await.unwrap();
+    assert_eq!(links("leaf", "parent").await, ["#id=b"]);
+    assert!(links("a", "child").await.is_empty());
+
+    // A record brings its children along and its own links stay in order.
+    stac.set_parents("b", &["a"]).await.unwrap();
+    assert_eq!(links("root", "child").await, ["#id=a", "#id=c"]);
+    assert_eq!(
+        rels(&stac.get("b").await.unwrap().unwrap()),
+        [
+            pair("self", "#id=b"),
+            pair("root", "#id=root"),
+            pair("parent", "#id=a"),
+            pair("child", "#id=leaf"),
+        ]
+    );
+
+    let snapshots = || async {
+        let table = fixture.catalog.load_table(&fixture.table).await.unwrap();
+        table.metadata().snapshots().count()
+    };
+    let before = (snapshots().await, stac.list().await.unwrap());
+    stac.set_parents("b", &["a"]).await.unwrap();
+    assert!(refused(stac.set_parents("root", &["a"]).await).contains("root Catalog"));
+    assert!(refused(stac.set_parents("b", &[]).await).contains("needs a parent"));
+    // Under itself, under a descendant, and under a descendant plus the root.
+    for parents in [&["a"][..], &["leaf"], &["root", "leaf"]] {
+        let result = stac.set_parents("a", parents).await;
+        assert!(
+            matches!(result, Err(Error::CatalogGraph { .. })),
+            "{parents:?}: {result:?}"
+        );
+    }
+    assert!(matches!(
+        stac.set_parents("b", &["c", "c"]).await,
+        Err(Error::InvalidRecord { .. })
+    ));
+    assert!(matches!(
+        stac.set_parents("b", &["missing"]).await,
+        Err(Error::ParentNotFound { .. })
+    ));
+    assert!(matches!(
+        stac.set_parents("missing", &["a"]).await,
+        Err(Error::RecordNotFound(_))
+    ));
+    assert_eq!((snapshots().await, stac.list().await.unwrap()), before);
+}
+
+#[tokio::test]
+async fn deleting_a_leaf_removes_every_link_to_it() {
+    let fixture = Fixture::new().await;
+    let stac = fixture.stac();
+    stac.init(Catalog::new("root", "Root")).await.unwrap();
+    for id in ["a", "b"] {
+        stac.create_catalog(Catalog::new(id, "Catalog"), &[])
+            .await
+            .unwrap();
+    }
+    let without_shared = stac.list().await.unwrap();
+    stac.create_collection(Collection::new("shared", "Two places"), &["a", "b"])
+        .await
+        .unwrap();
+
+    assert!(refused(stac.delete("root").await).contains("root Catalog"));
+    assert!(refused(stac.delete("a").await).contains("children"));
+    assert!(matches!(
+        stac.delete("missing").await,
+        Err(Error::RecordNotFound(id)) if id == "missing"
+    ));
+    assert_eq!(stac.list().await.unwrap().len(), 4);
+
+    stac.delete("shared").await.unwrap();
+    assert_eq!(stac.list().await.unwrap(), without_shared);
+    // The ID is free again and the emptied parents can go too.
+    stac.create_catalog(Catalog::new("shared", "Reused"), &["a"])
+        .await
+        .unwrap();
+    for id in ["shared", "a", "b"] {
+        stac.delete(id).await.unwrap();
+    }
+    assert_eq!(stac.list().await.unwrap().len(), 1);
 }

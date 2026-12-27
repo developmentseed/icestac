@@ -1,5 +1,5 @@
-//! Hierarchy rules that the public API cannot violate on its own, checked
-//! against records as another writer could have left them.
+//! Hierarchies as another writer could have left them, including states the
+//! public API cannot produce.
 
 use iceberg::{NamespaceIdent, TableIdent};
 use stac::{Catalog, Collection, Link};
@@ -7,206 +7,192 @@ use stac::{Catalog, Collection, Link};
 use super::{ICEBERG_ITEMS, Record, fragment, validate};
 use crate::Error;
 
-/// A record whose managed links are exactly `links`, as `(rel, target ID)`.
-fn record(id: &str, collection: bool, links: &[(&str, &str)]) -> Record {
-    let links = links
-        .iter()
-        .map(|(rel, target)| Link::new(fragment(target), rel))
-        .collect();
-    if collection {
-        let mut collection = Collection::new(id, "description");
-        collection.links = links;
-        Record::Collection(collection)
-    } else {
-        let mut catalog = Catalog::new(id, "description");
-        catalog.links = links;
-        Record::Catalog(catalog)
+fn table() -> TableIdent {
+    TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into())
+}
+
+fn links(id: &str, parents: &[&str], children: &[&str]) -> Vec<Link> {
+    let mut links = vec![
+        Link::new(fragment(id), "self"),
+        Link::new("#id=root", "root"),
+    ];
+    for (rel, targets) in [("parent", parents), ("child", children)] {
+        links.extend(
+            targets
+                .iter()
+                .map(|target| Link::new(fragment(target), rel)),
+        );
     }
+    links
+}
+
+fn catalog(id: &str, parents: &[&str], children: &[&str]) -> Record {
+    let mut catalog = Catalog::new(id, "description");
+    catalog.links = links(id, parents, children);
+    Record::Catalog(catalog)
+}
+
+fn collection(id: &str, parents: &[&str]) -> Record {
+    let mut collection = Collection::new(id, "description");
+    collection.links = links(id, parents, &[]);
+    Record::Collection(collection)
 }
 
 fn root(children: &[&str]) -> Record {
-    let mut links = vec![("self", "root"), ("root", "root")];
-    links.extend(children.iter().map(|child| ("child", *child)));
-    record("root", false, &links)
+    catalog("root", &[], children)
 }
 
 fn reason(records: &[Record]) -> String {
-    let table = TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into());
-    match validate(&table, records) {
+    match validate(&table(), records) {
         Err(Error::CatalogGraph { reason, .. }) => reason,
         other => panic!("expected a hierarchy error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn lookups_are_local_but_mutations_reject_a_broken_graph() {
+    use iceberg::CatalogBuilder;
+    use iceberg::arrow::schema_to_arrow_schema;
+    use iceberg::io::LocalFsStorageFactory;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use std::sync::Arc;
+
+    let warehouse = tempfile::tempdir().unwrap();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load(
+            "test",
+            [(
+                MEMORY_CATALOG_WAREHOUSE.into(),
+                warehouse.path().to_str().unwrap().to_owned(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
+    let stac = super::StacCatalog::new(Arc::new(catalog), table());
+    stac.init(Catalog::new("root", "Root")).await.unwrap();
+    let base = stac.load().await.unwrap();
+    let schema = Arc::new(schema_to_arrow_schema(base.current_schema_ref().as_ref()).unwrap());
+    // Simulate an external writer. The missing child is unrelated to a's lookup.
+    let mut a = collection("a", &["root"]);
+    a.links_mut()
+        .unwrap()
+        .push(Link::new("./missing_items", "items").r#type(Some(ICEBERG_ITEMS.into())));
+    let mut bad = collection("bad", &["root"]);
+    bad.links_mut()
+        .unwrap()
+        .push(Link::new("../unsafe", "items").r#type(Some(ICEBERG_ITEMS.into())));
+    let records = [root(&["a", "bad", "gone"]), a, bad];
+    stac.overwrite(&base, super::stored::rewrite(&schema, &records).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(stac.get("a").await.unwrap(), Some(stac::Value::Collection(c)) if c.id == "a")
+    );
+    assert!(
+        matches!(stac.item_table("a").await, Err(Error::TableNotFound {table,..}) if table.name() == "missing_items")
+    );
+    assert!(
+        matches!(stac.item_table("bad").await, Err(Error::CatalogGraph {reason,..}) if reason.contains("../unsafe"))
+    );
+    assert!(matches!(
+        stac.unlink_item_table("a").await,
+        Err(Error::CatalogGraph { .. })
+    ));
 }
 
 #[test]
 fn accepts_a_shared_descendant() {
     let records = [
         root(&["a", "b"]),
-        record(
-            "a",
-            false,
-            &[
-                ("self", "a"),
-                ("root", "root"),
-                ("parent", "root"),
-                ("child", "c"),
-            ],
-        ),
-        record(
-            "b",
-            false,
-            &[
-                ("self", "b"),
-                ("root", "root"),
-                ("parent", "root"),
-                ("child", "c"),
-            ],
-        ),
-        record(
-            "c",
-            true,
-            &[
-                ("self", "c"),
-                ("root", "root"),
-                ("parent", "a"),
-                ("parent", "b"),
-            ],
-        ),
+        catalog("a", &["root"], &["c"]),
+        catalog("b", &["root"], &["c"]),
+        collection("c", &["a", "b"]),
     ];
-    let table = TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into());
-    assert_eq!(validate(&table, &records).unwrap(), "root");
+    assert_eq!(validate(&table(), &records).unwrap(), "root");
 }
 
 #[test]
 fn rejects_missing_or_ambiguous_roots() {
-    assert!(reason(&[]).contains("exactly one record without a parent"));
-    let two = [
-        root(&[]),
-        record("other", false, &[("self", "other"), ("root", "root")]),
-    ];
-    assert!(reason(&two).contains("exactly one record without a parent"));
-    // A parentless Collection cannot be the root.
-    let collection = [record("root", true, &[("self", "root"), ("root", "root")])];
-    assert!(reason(&collection).contains("exactly one record without a parent"));
+    for records in [
+        vec![],
+        vec![root(&[]), catalog("other", &[], &[])],
+        vec![collection("root", &[])],
+    ] {
+        assert!(reason(&records).contains("exactly one record without a parent"));
+    }
 }
 
 #[test]
 fn rejects_broken_managed_links() {
-    let duplicate = [root(&[]), root(&[])];
-    assert!(reason(&duplicate).contains("more than once"));
+    assert!(reason(&[root(&[]), root(&[])]).contains("more than once"));
+    assert!(reason(&[root(&["gone"])]).contains("missing `gone`"));
+    assert!(reason(&[root(&[]), catalog("a", &["root"], &[])]).contains("reciprocal"));
 
-    let no_self = [record("root", false, &[("root", "root")])];
-    assert!(reason(&no_self).contains("exactly one `self`"));
+    let mut no_self = root(&[]);
+    no_self
+        .links_mut()
+        .unwrap()
+        .retain(|link| link.rel != "self");
+    assert!(reason(&[no_self]).contains("exactly one `self`"));
 
-    let mut external = Catalog::new("root", "description");
-    external.links = vec![Link::new("https://example.org/catalog.json", "self")];
-    assert!(reason(&[Record::Catalog(external)]).contains("not an `#id=` fragment"));
+    let mut external = root(&[]);
+    external.links_mut().unwrap()[0] = Link::new("https://example.org/catalog.json", "self");
+    assert!(reason(&[external]).contains("not an `#id=` fragment"));
 
-    let one_sided = [
-        root(&[]),
-        record(
-            "a",
-            false,
-            &[("self", "a"), ("root", "root"), ("parent", "root")],
-        ),
-    ];
-    assert!(reason(&one_sided).contains("reciprocal"));
+    let mut wrong_root = catalog("a", &["root"], &[]);
+    wrong_root.links_mut().unwrap()[1] = Link::new("#id=a", "root");
+    assert!(reason(&[root(&["a"]), wrong_root]).contains("`root` link to `a`"));
+}
 
-    let dangling = [root(&["gone"])];
-    assert!(reason(&dangling).contains("missing `gone`"));
-
-    let wrong_root = [
-        root(&["a"]),
-        record(
-            "a",
-            false,
-            &[("self", "a"), ("root", "a"), ("parent", "root")],
-        ),
-    ];
-    assert!(reason(&wrong_root).contains("`root` link to `a`"));
+#[test]
+fn rejects_duplicate_edges_in_either_direction() {
+    let children = [root(&["a", "a"]), collection("a", &["root"])];
+    let parents = [root(&["a"]), collection("a", &["root", "root"])];
+    assert!(reason(&children).contains("duplicate `child`"));
+    assert!(reason(&parents).contains("duplicate `parent`"));
 }
 
 #[test]
 fn rejects_cycles_and_unreachable_records() {
     let cycle = [
         root(&["a"]),
-        record(
-            "a",
-            false,
-            &[
-                ("self", "a"),
-                ("root", "root"),
-                ("parent", "root"),
-                ("parent", "b"),
-                ("child", "b"),
-            ],
-        ),
-        record(
-            "b",
-            false,
-            &[
-                ("self", "b"),
-                ("root", "root"),
-                ("parent", "a"),
-                ("child", "a"),
-            ],
-        ),
+        catalog("a", &["root", "b"], &["b"]),
+        catalog("b", &["a"], &["a"]),
     ];
     assert!(reason(&cycle).contains("cycle through `a`"));
 
-    // Two records that are each other's parent never touch the root.
     let island = [
         root(&[]),
-        record(
-            "a",
-            false,
-            &[
-                ("self", "a"),
-                ("root", "root"),
-                ("parent", "b"),
-                ("child", "b"),
-            ],
-        ),
-        record(
-            "b",
-            false,
-            &[
-                ("self", "b"),
-                ("root", "root"),
-                ("parent", "a"),
-                ("child", "a"),
-            ],
-        ),
+        catalog("a", &["b"], &["b"]),
+        catalog("b", &["a"], &["a"]),
     ];
     assert!(reason(&island).contains("not reachable from `root`"));
 }
 
 #[test]
 fn rejects_invalid_item_table_links() {
-    let claims = |id: &'static str, collection: bool, hrefs: &[&str]| {
-        let mut record = record(
-            id,
-            collection,
-            &[("self", id), ("root", "root"), ("parent", "root")],
-        );
+    let claims = |mut record: Record, hrefs: &[&str]| {
         for href in hrefs {
             let link = Link::new(href, "items").r#type(Some(ICEBERG_ITEMS.into()));
-            record.links_mut().push(link);
+            record.links_mut().unwrap().push(link);
         }
         record
     };
-    let on_catalog = [root(&["a"]), claims("a", false, &["./t"])];
+    let on_catalog = [root(&["a"]), claims(catalog("a", &["root"], &[]), &["./t"])];
     assert!(reason(&on_catalog).contains("only a Collection may"));
-    let two_tables = [root(&["a"]), claims("a", true, &["./t", "./u"])];
+    let a = || collection("a", &["root"]);
+    let two_tables = [root(&["a"]), claims(a(), &["./t", "./u"])];
     assert!(reason(&two_tables).contains("only one"));
     for href in ["t", "./", "./..", "../t", "./other/t", "s3://bucket/t"] {
-        let elsewhere = [root(&["a"]), claims("a", true, &[href])];
+        let elsewhere = [root(&["a"]), claims(a(), &[href])];
         assert!(reason(&elsewhere).contains("not `./<table>`"), "{href}");
     }
     let shared = [
         root(&["a", "b"]),
-        claims("a", true, &["./t"]),
-        claims("b", true, &["./t"]),
+        claims(a(), &["./t"]),
+        claims(collection("b", &["root"]), &["./t"]),
     ];
     assert!(reason(&shared).contains("`a` and `b` both link Item table `t`"));
 }

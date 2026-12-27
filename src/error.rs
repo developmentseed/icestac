@@ -101,6 +101,19 @@ pub enum Error {
         parent: String,
     },
 
+    /// The STAC catalog has no Catalog or Collection with this ID.
+    #[error("no Catalog or Collection with ID `{0}` was found")]
+    RecordNotFound(String),
+
+    /// A stored Catalog or Collection does not allow the requested change.
+    #[error("cannot change STAC record `{id}`: {reason}")]
+    InvalidChange {
+        /// ID of the stored record.
+        id: String,
+        /// The rule that the change would break.
+        reason: &'static str,
+    },
+
     /// The table already holds records, so it cannot be initialized again.
     #[error("STAC catalog table `{0}` is already initialized")]
     CatalogInitialized(iceberg::TableIdent),

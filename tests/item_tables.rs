@@ -322,6 +322,126 @@ async fn linking_again_settles_an_unknown_commit() {
     );
 }
 
+#[tokio::test]
+async fn unlinking_keeps_the_table_and_allows_deletion() {
+    let (fixture, stac) = setup().await;
+    assert!(matches!(
+        stac.unlink_item_table(COLLECTION).await,
+        Err(Error::NoItemTable(id)) if id == COLLECTION
+    ));
+    for id in ["missing", "root"] {
+        assert!(matches!(
+            stac.unlink_item_table(id).await,
+            Err(Error::CollectionNotFound(_))
+        ));
+    }
+
+    fixture
+        .writer()
+        .post(reader(&items(0..5, 1), 5), WriteMode::Upsert)
+        .await
+        .unwrap();
+    let name = fixture.ident.name();
+    stac.link_item_table(COLLECTION, name).await.unwrap();
+
+    // Metadata changes keep the link. Deletion refuses to orphan the table.
+    let mut edited = Collection::new(COLLECTION, "Edited");
+    let api = Link::new("https://example.org/items", "items");
+    edited.links.push(api);
+    stac.replace_collection(edited).await.unwrap();
+    let api = ("https://example.org/items".to_owned(), None);
+    assert_eq!(
+        item_links(&stac, COLLECTION).await,
+        [iceberg_link(name), api.clone()]
+    );
+    assert!(matches!(
+        stac.delete(COLLECTION).await,
+        Err(Error::InvalidChange { reason, .. }) if reason.contains("Item table")
+    ));
+
+    // Unlinking leaves the producer's link and the table's Items.
+    let before = fixture.catalog.load_table(&fixture.ident).await.unwrap();
+    stac.unlink_item_table(COLLECTION).await.unwrap();
+    assert_eq!(item_links(&stac, COLLECTION).await, [api]);
+    let relinked = stac.link_item_table(COLLECTION, name).await.unwrap();
+    assert_eq!(relinked.metadata_location(), before.metadata_location());
+
+    stac.unlink_item_table(COLLECTION).await.unwrap();
+    stac.delete(COLLECTION).await.unwrap();
+    assert!(stac.get(COLLECTION).await.unwrap().is_none());
+    let after = fixture.catalog.load_table(&fixture.ident).await.unwrap();
+    assert_eq!(after.metadata_location(), before.metadata_location());
+
+    // A link whose table is already gone can be cleared too.
+    stac.create_item_table("other", "gone", schema())
+        .await
+        .unwrap();
+    let gone = TableIdent::new(fixture.ident.namespace().clone(), "gone".into());
+    fixture.catalog.drop_table(&gone).await.unwrap();
+    stac.unlink_item_table("other").await.unwrap();
+    assert!(item_links(&stac, "other").await.is_empty());
+}
+
+#[tokio::test]
+async fn stale_mutations_conflict_and_change_nothing() {
+    for operation in ["replace", "set_parents", "delete", "unlink"] {
+        let (fixture, stac) = setup().await;
+        stac.create_catalog(Catalog::new("group", "Another parent"), &[])
+            .await
+            .unwrap();
+        stac.create_item_table(COLLECTION, "s2_l2a", schema())
+            .await
+            .unwrap();
+        let before = stac.list().await.unwrap();
+
+        let faulty = FaultyCatalog::new(&fixture, Fault::ChangeAfterLoad(1));
+        let stale = open(&fixture, faulty);
+        let result = match operation {
+            "replace" => {
+                let edited = Collection::new("other", "Edited");
+                stale.replace_collection(edited).await
+            }
+            "set_parents" => stale.set_parents("other", &["group"]).await,
+            "delete" => stale.delete("other").await,
+            _ => stale.unlink_item_table(COLLECTION).await,
+        };
+        assert!(
+            matches!(result, Err(Error::CommitConflict { .. })),
+            "{operation}: {result:?}"
+        );
+        // Undo the concurrent change; everything else is as it was.
+        stac.delete("concurrent").await.unwrap();
+        assert_eq!(stac.list().await.unwrap(), before, "{operation}");
+    }
+}
+
+#[tokio::test]
+async fn repeating_a_removal_settles_an_unknown_commit() {
+    let (fixture, stac) = setup().await;
+    stac.create_item_table(COLLECTION, "s2_l2a", schema())
+        .await
+        .unwrap();
+    let flaky = || {
+        open(
+            &fixture,
+            FaultyCatalog::new(&fixture, Fault::LoseAcknowledgement),
+        )
+    };
+
+    let unlinked = flaky().unlink_item_table(COLLECTION).await;
+    assert!(matches!(unlinked, Err(Error::CommitUnknown { .. })));
+    assert!(matches!(
+        stac.unlink_item_table(COLLECTION).await,
+        Err(Error::NoItemTable(_))
+    ));
+    let deleted = flaky().delete(COLLECTION).await;
+    assert!(matches!(deleted, Err(Error::CommitUnknown { .. })));
+    assert!(matches!(
+        stac.delete(COLLECTION).await,
+        Err(Error::RecordNotFound(id)) if id == COLLECTION
+    ));
+}
+
 #[test]
 fn futures_can_move_between_threads() {
     fn assert_send<T: Send>(_: T) {}
@@ -330,6 +450,11 @@ fn futures_can_move_between_threads() {
         assert_send(stac.create_item_table("a", "b", schema));
         assert_send(stac.link_item_table("a", "b"));
         assert_send(stac.item_table("a"));
+        assert_send(stac.unlink_item_table("a"));
+        assert_send(stac.set_parents("a", &["b"]));
+        assert_send(stac.delete("a"));
+        assert_send(stac.replace_catalog(Catalog::new("a", "b")));
+        assert_send(stac.replace_collection(Collection::new("a", "b")));
     };
 }
 
