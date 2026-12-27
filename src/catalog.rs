@@ -9,6 +9,7 @@ use futures::TryStreamExt;
 use iceberg::arrow::{ArrowReaderOptions, schema_to_arrow_schema};
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, Schema,
+    SortOrder, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -283,8 +284,31 @@ impl StacCatalog {
         table_name: &str,
         schema: Schema,
     ) -> Result<Table> {
-        // Check everything we can before the first change.
+        self.create_item_table_with_layout(collection_id, table_name, schema, None, None)
+            .await
+    }
+
+    /// Create and link an Item table with an Iceberg partition spec and sort order.
+    ///
+    /// Omit either for the Iceberg default. Bind sort source IDs to `schema`.
+    /// As with [`Self::create_item_table`], linking is a separate commit.
+    pub async fn create_item_table_with_layout(
+        &self,
+        collection_id: &str,
+        table_name: &str,
+        schema: Schema,
+        partition_spec: Option<UnboundPartitionSpec>,
+        sort_order: Option<SortOrder>,
+    ) -> Result<Table> {
         Binding::validate_committed(&schema)?;
+        let ident = TableIdent::new(self.table.namespace().clone(), table_name.to_owned());
+        let spec = partition_spec
+            .clone()
+            .map(|s| s.bind(schema.clone()))
+            .transpose()?
+            .unwrap_or_else(iceberg::spec::PartitionSpec::unpartition_spec);
+        let order = sort_order.unwrap_or_else(SortOrder::unsorted_order);
+        crate::writer::validate_layout(&ident, &schema, &spec, &order)?;
         let (_, records, _) = self.snapshot().await?;
         let invalid = |reason: &str| Error::InvalidItemTable {
             collection: collection_id.to_owned(),
@@ -295,7 +319,6 @@ impl StacCatalog {
             return Err(invalid("the Collection already links this table"));
         }
         let namespace = self.table.namespace();
-        let ident = TableIdent::new(namespace.clone(), table_name.to_owned());
         if self.catalog.table_exists(&ident).await? {
             return Err(invalid(
                 "the table already exists; use `link_item_table` to adopt it",
@@ -304,6 +327,8 @@ impl StacCatalog {
 
         let creation = TableCreation::builder()
             .name(table_name.to_owned())
+            .partition_spec_opt(partition_spec)
+            .sort_order(order)
             .schema(schema)
             .format_version(FormatVersion::V3)
             .build();

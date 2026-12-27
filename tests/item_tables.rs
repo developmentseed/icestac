@@ -76,6 +76,269 @@ fn snapshots(table: &Table) -> usize {
     table.metadata().snapshots().count()
 }
 
+fn physical_ids(file: &iceberg::spec::DataFile) -> Vec<String> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let input = std::fs::File::open(file.file_path().trim_start_matches("file://")).unwrap();
+    let mut ids = Vec::new();
+    for batch in ParquetRecordBatchReaderBuilder::try_new(input)
+        .unwrap()
+        .build()
+        .unwrap()
+    {
+        let batch = batch.unwrap();
+        ids.extend(
+            batch
+                .column_by_name("id")
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .map(|s| s.unwrap().to_owned()),
+        );
+    }
+    ids
+}
+
+#[tokio::test]
+async fn sort_only_keeps_nulls_first_across_output_batches() {
+    use iceberg::spec::{NullOrder, SortDirection, SortField, SortOrder, Transform};
+
+    let (fixture, stac) = setup().await;
+    let schema = schema();
+    let order = SortOrder::builder()
+        .with_sort_field(SortField {
+            source_id: schema.field_by_name("datetime").unwrap().id,
+            transform: Transform::Identity,
+            direction: SortDirection::Descending,
+            null_order: NullOrder::First,
+        })
+        .build(&schema)
+        .unwrap();
+    let table = stac
+        .create_item_table_with_layout(COLLECTION, "ordered", schema, None, Some(order))
+        .await
+        .unwrap();
+    let scratch = tempdir().unwrap();
+    let writer = ItemWriter::new(
+        fixture.catalog.clone(),
+        table.identifier().clone(),
+        COLLECTION,
+        scratch.path().into(),
+    );
+    writer
+        .post(reader(&items(0..2050, 1), 113), WriteMode::Append)
+        .await
+        .unwrap();
+    let table = stac.item_table(COLLECTION).await.unwrap();
+    let manifests = table
+        .manifest_list_reader(table.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    let manifest = table
+        .manifest_reader()
+        .read(&manifests.entries()[0])
+        .await
+        .unwrap();
+    let file = manifest.entries()[0].data_file();
+    assert_eq!(file.record_count(), 2050);
+    let mut ids = physical_ids(file);
+    // Every seventh fixture timestamp is null. Ties have no specified order.
+    let mut expected = (0..2050)
+        .step_by(7)
+        .map(common::item_id)
+        .collect::<Vec<_>>();
+    ids[..expected.len()].sort();
+    expected.extend((0..2050).rev().filter(|n| n % 7 != 0).map(common::item_id));
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn partition_only_writes_use_iceberg_transform_values() {
+    use iceberg::spec::{Literal, PartitionSpec, Struct, Transform};
+    // The fixture starts at 2023-11-14 22:13:20 UTC; one minute per ID.
+    for (transform, value) in [
+        (Transform::Year, Literal::int(53)),
+        (Transform::Day, Literal::date(19675)),
+        (Transform::Hour, Literal::int(472222)),
+    ] {
+        let (fixture, stac) = setup().await;
+        let spec = PartitionSpec::builder(schema())
+            .add_partition_field("collection", "source", Transform::Identity)
+            .unwrap()
+            .add_partition_field("datetime", "period", transform)
+            .unwrap()
+            .build()
+            .unwrap();
+        let table = stac
+            .create_item_table_with_layout(COLLECTION, "periods", schema(), Some(spec.into()), None)
+            .await
+            .unwrap();
+        let scratch = tempdir().unwrap();
+        let writer = ItemWriter::new(
+            fixture.catalog.clone(),
+            table.identifier().clone(),
+            COLLECTION,
+            scratch.path().into(),
+        );
+        writer
+            .post(reader(&items([1, 2], 1), 1), WriteMode::Append)
+            .await
+            .unwrap();
+        let table = stac.item_table(COLLECTION).await.unwrap();
+        let manifests = table
+            .manifest_list_reader(table.metadata().current_snapshot().unwrap())
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(manifests.entries().len(), 1);
+        let manifest = table
+            .manifest_reader()
+            .read(&manifests.entries()[0])
+            .await
+            .unwrap();
+        assert_eq!(manifest.entries().len(), 1);
+        let file = manifest.entries()[0].data_file();
+        assert_eq!(file.record_count(), 2);
+        assert_eq!(
+            file.partition(),
+            &Struct::from_iter([Some(Literal::string(COLLECTION)), Some(value)])
+        );
+        assert_eq!(file.sort_order_id().unwrap_or_default(), 0);
+    }
+}
+
+#[tokio::test]
+async fn writer_sorts_across_batches_and_moves_corrections_between_months() {
+    use arrow_array::{Int64Array, RecordBatch, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field};
+    use iceberg::spec::{
+        Literal, NullOrder, PartitionSpec, SortDirection, SortField, SortOrder, Struct, Transform,
+    };
+
+    fn batch(rows: &[(usize, Option<i64>, Option<i64>)]) -> RecordBatch {
+        let base = items(rows.iter().map(|r| r.0), 1);
+        let mut columns = base.columns().to_vec();
+        let dates = TimestampMillisecondArray::from_iter(
+            rows.iter().map(|r| r.1.map(|day| day * 86_400_000)),
+        )
+        .with_timezone("UTC");
+        columns[base.schema().index_of("datetime").unwrap()] = Arc::new(dates);
+        let mut fields = base.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("hilbert_key", DataType::Int64, true)));
+        columns.push(Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.2))));
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap()
+    }
+
+    async fn files(table: &Table) -> Vec<(Struct, Vec<String>)> {
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let manifests = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let mut files = vec![];
+        for entry in manifests.entries() {
+            let manifest = table.manifest_reader().read(entry).await.unwrap();
+            for live in manifest.entries().iter().filter(|f| f.is_alive()) {
+                let file = live.data_file();
+                assert_eq!(
+                    entry.partition_spec_id,
+                    table.metadata().default_partition_spec_id()
+                );
+                assert_eq!(
+                    i64::from(file.sort_order_id().unwrap()),
+                    table.metadata().default_sort_order_id()
+                );
+                files.push((file.partition().clone(), physical_ids(file)));
+            }
+        }
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files
+    }
+
+    let (fixture, stac) = setup().await;
+    let first = batch(&[
+        (1, Some(0), Some(5)),
+        (2, Some(35), Some(4)),
+        (3, Some(1), None),
+        (4, Some(2), Some(5)),
+        (5, None, Some(8)),
+        (6, Some(3), Some(1)),
+    ]);
+    let schema = item_schema(first.schema_ref()).unwrap();
+    let spec = PartitionSpec::builder(schema.clone())
+        .add_partition_field("datetime", "month", Transform::Month)
+        .unwrap()
+        .build()
+        .unwrap();
+    let key = |name, direction, null_order| SortField {
+        source_id: schema.field_by_name(name).unwrap().id,
+        transform: Transform::Identity,
+        direction,
+        null_order,
+    };
+    let order = SortOrder::builder()
+        .with_sort_field(key(
+            "hilbert_key",
+            SortDirection::Ascending,
+            NullOrder::Last,
+        ))
+        .with_sort_field(key("id", SortDirection::Descending, NullOrder::First))
+        .build(&schema)
+        .unwrap();
+    let table = stac
+        .create_item_table_with_layout(
+            COLLECTION,
+            "monthly",
+            schema,
+            Some(spec.into()),
+            Some(order),
+        )
+        .await
+        .unwrap();
+    let scratch = tempdir().unwrap();
+    let writer = ItemWriter::new(
+        fixture.catalog.clone(),
+        table.identifier().clone(),
+        COLLECTION,
+        scratch.path().into(),
+    );
+    writer
+        .post(reader(&first, 2), WriteMode::Append)
+        .await
+        .unwrap();
+    let expected = |month: Option<i32>, ids: &[usize]| {
+        (
+            Struct::from_iter([month.map(Literal::int)]),
+            ids.iter().copied().map(common::item_id).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        files(&stac.item_table(COLLECTION).await.unwrap()).await,
+        vec![
+            expected(Some(1), &[2]),
+            expected(None, &[5]),
+            expected(Some(0), &[6, 4, 1, 3])
+        ]
+    );
+    let changes = batch(&[
+        (4, Some(32), Some(0)),
+        (2, Some(34), Some(7)),
+        (7, Some(2), Some(2)),
+    ]);
+    let post = writer
+        .post(reader(&changes, 1), WriteMode::Upsert)
+        .await
+        .unwrap();
+    assert_eq!((post.inserted, post.replaced), (1, 2));
+    let table = stac.item_table(COLLECTION).await.unwrap();
+    assert_eq!(
+        files(&table).await,
+        vec![
+            expected(Some(1), &[4, 2]),
+            expected(None, &[5]),
+            expected(Some(0), &[6, 7, 1, 3])
+        ]
+    );
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn a_collection_finds_its_items_in_a_table_with_another_name() {
     let (fixture, stac) = setup().await;

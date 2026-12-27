@@ -338,6 +338,10 @@ pub enum Error {
         source: Box<iceberg::Error>,
     },
 
+    /// The partition and sort stage could not execute or spill.
+    #[error("cannot order Item rewrite batches: {0}")]
+    RewriteOrder(#[source] Box<dyn std::error::Error + Send + Sync>),
+
     /// Arrow could not construct or filter a rewrite batch.
     #[error("cannot {operation} for Item rewrite: {source}")]
     RewriteArrow {

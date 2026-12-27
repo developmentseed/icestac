@@ -16,6 +16,8 @@ use iceberg::spec::{
     Transform,
 };
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, Runtime, TableCreation};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet_geospatial::{WkbMetadata, WkbType};
@@ -799,10 +801,7 @@ async fn split_tasks_cover_one_file_once_even_when_read_out_of_order() {
         DefaultLocationGenerator::new(table.metadata()).unwrap(),
         DefaultFileNameGenerator::new("fixture-survivors".into(), None, DataFileFormat::Parquet),
     );
-    let mut writer = DataFileWriterBuilder::new(rolling)
-        .build(None)
-        .await
-        .unwrap();
+    let mut writer = PartitionWriter::new(&table, rolling);
     let tasks = Box::pin(stream::iter([
         split(boundary, size - boundary),
         split(0, boundary),
@@ -812,7 +811,7 @@ async fn split_tasks_cover_one_file_once_even_when_read_out_of_order() {
             &mut Source::Post(&mut scratch),
             tasks,
             &layout,
-            &mut writer,
+            &mut BatchSink::Direct(&mut writer),
             &no_cancel,
         )
         .await
@@ -905,7 +904,7 @@ async fn preflight_rejects_live_partitioned_file_after_default_reverts() {
     assert!(matches!(
         error,
         Error::UnsupportedLayout {
-            reason: "live file uses a partitioned or unknown spec",
+            reason: "live file uses a different or unknown partition spec",
             ..
         }
     ));
@@ -961,7 +960,7 @@ async fn preflight_rejects_nonzero_sort_id_even_when_no_longer_default_or_define
         assert!(matches!(
             error,
             Error::UnsupportedLayout {
-                reason: "live file uses a sorted or unknown sort order",
+                reason: "live file uses a different or unknown sort order",
                 ..
             }
         ));

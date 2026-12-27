@@ -18,6 +18,7 @@ use crate::{Error, Limit, Result};
 
 pub(crate) mod guard;
 mod rewrite;
+pub(crate) use rewrite::validate_layout;
 
 enum Attempt {
     Post(Box<dyn RecordBatchReader + Send>, WriteMode, WriterLimits),
@@ -83,6 +84,8 @@ pub struct WriterLimits {
     /// is approximate between those checkpoints: one batch (and its index
     /// growth) can overshoot the limit before it is detected. A failure
     /// removes the attempt scratch like any other pre-publication error.
+    /// Partitioned or sorted writes give the remaining budget to the sort's
+    /// spill manager. Spill failures return [`Error::RewriteOrder`].
     pub max_scratch_bytes: Option<u64>,
     /// Maximum [`RecordBatch::get_array_memory_size`] of one nonempty input
     /// batch, checked right after the reader returns it and before it is
@@ -146,8 +149,10 @@ impl WriterLimits {
 /// aliases), external writes and maintenance for the lifetime of the owner.
 /// This process-local guard is not a distributed lock.
 ///
-/// The table must already exist and be a supported unpartitioned, unsorted
-/// Iceberg v3 Item table without live delete files. The caller supplies a
+/// The table must already exist and be an Iceberg v3 Item table without live
+/// delete files. The writer honors identity and temporal partitions and
+/// identity sort keys on supported top-level columns. It sorts new files,
+/// not the entire partition across posts. The caller supplies a
 /// private local scratch root, preferably on a quota-controlled volume.
 /// Scratch is temporary, not a recovery log. Schema evolution is not provided.
 /// [`StacCatalog::create_item_table`](crate::StacCatalog::create_item_table)

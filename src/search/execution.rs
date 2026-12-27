@@ -52,7 +52,7 @@ impl PartitionStream for NativeScan {
     }
 }
 
-pub(super) async fn execute(
+pub(crate) async fn execute(
     input: BoxStream<'static, Result<RecordBatch>>,
     schema: SchemaRef,
     output: &SchemaRef,

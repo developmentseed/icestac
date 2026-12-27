@@ -65,14 +65,16 @@ The key scan and the commit cannot be timed separately through the public API. S
 
 If you control a new ID scheme and expect to group files by a stable partition key, consider putting that key first. For example, `53MPR_S2B_…` keeps IDs for tile `53MPR` together in lexical order across satellites. With `S2B_53MPR_…`, a file containing both S2B and S2C observations can span many unrelated tiles in ID order.
 
-A reader checking file minimum and maximum IDs can skip more files when their ranges overlap little and updates target only a few ranges. **This does not speed up icestac upserts today.** The writer only supports unpartitioned tables and still scans every live ID. Keep existing canonical IDs: changing a prefix makes the Item look new.
+A reader checking file minimum and maximum IDs can skip more files when their ranges overlap little and updates target only a few ranges. **This does not speed up icestac upserts today.** The writer scans every live ID, including across partitions. Keep existing canonical IDs: changing a prefix makes the Item look new.
 
 ## Choosing WriterLimits
 
 `WriterLimits` are early guard rails, not enforcement. See `ItemWriter::with_limits`.
 
 - `max_batch_bytes` checks `RecordBatch::get_array_memory_size` of each input batch before normalization. Budget peak RSS as roughly 25 MiB plus 3.5 to 5 times this value, plus Parquet buffers. For the long ID shape, 512 to 8,192 rows per batch (0.55 to 8.8 MB) kept RSS under 65 MiB.
-- `max_scratch_bytes` should be your scratch budget for one attempt: the measured multiple of the submission's uncompressed Arrow size from above, with headroom. It is checked after each spooled batch, after the spool is finished and once more after matching, so it overshoots by up to one batch and its index growth. In the test, a limit 5% below the measured 367.1 MiB peak (348.7 MiB) was exceeded at 348.9 MiB, after 3.6 s of a post that took 5.6 to 6.8 s without the limit. No snapshot was added, the scratch root was empty, and the same owner then accepted the next post. Growth after the last check, during the rewrite, is not covered.
+- `max_scratch_bytes` should be your scratch budget for one attempt: the measured multiple of the submission's uncompressed Arrow size from above, with headroom. It is checked after each spooled batch, after the spool is finished and once more after matching, so it overshoots by up to one batch and its index growth. In the test, a limit 5% below the measured 367.1 MiB peak (348.7 MiB) was exceeded at 348.9 MiB, after 3.6 s of a post that took 5.6 to 6.8 s without the limit. No snapshot was added, the scratch root was empty, and the same owner then accepted the next post. Growth of the index after the last check, during the rewrite, is not covered.
+
+Partitioned or sorted writes use a separate DataFusion sort with a 128 MiB tracked memory pool and one open partition writer. The measurements here predate that path. The sort can spill the combined submission and surviving rows from affected files under the attempt directory. `max_scratch_bytes` minus the measured spool and index size at the start of the rewrite sets the spill budget. Without a limit, spill can fill the volume. A sort failure returns `RewriteOrder` before publication. The pool excludes input buffers, Parquet buffers and file descriptors retained for commit.
 - Neither limit bounds Parquet row-group buffering, scan buffers or the native add and remove lists. Use the table properties named under Memory for row groups and rolling size, and use process or container limits for RSS.
 - There is no file-count limit. The tests covered tables of up to 524,288 rows in up to 512 files and 1.2 million rows in two to three files. Larger tables and file counts are unmeasured.
 

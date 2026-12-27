@@ -526,13 +526,13 @@ async fn active_partition_sort_and_delete_rejection_precede_any_reader_access() 
             true,
             false,
             false,
-            "live file uses a partitioned or unknown spec",
+            "live file uses a different or unknown partition spec",
         ),
         (
             false,
             true,
             false,
-            "live file uses a sorted or unknown sort order",
+            "live file uses a different or unknown sort order",
         ),
         (false, false, true, "snapshot has live delete files"),
     ] {

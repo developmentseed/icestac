@@ -17,18 +17,19 @@ use iceberg::metadata_columns::{
 };
 use iceberg::scan::FileScanTaskStream;
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, PartitionKey,
-    SortOrder, Struct,
+    DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType,
 };
 use iceberg::table::Table;
-use iceberg::writer::base_writer::data_file_writer::{DataFileWriter, DataFileWriterBuilder};
+mod layout;
+use futures::channel::mpsc;
 use iceberg::writer::file_writer::location_generator::{
     DefaultFileNameGenerator, DefaultLocationGenerator,
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::file_writer::{FileWriterBuilder, ParquetWriter, ParquetWriterBuilder};
-use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{ErrorKind, TableIdent};
+pub(crate) use layout::validate_layout;
+use layout::{BatchSink, PartitionWriter};
 use uuid::Uuid;
 
 use super::{WriteMode, WriterLimits};
@@ -83,17 +84,15 @@ pub(super) async fn inspect<'a>(
     if metadata.format_version() != FormatVersion::V3 {
         return Err(layout("table is not Iceberg v3"));
     }
-    if !metadata.default_partition_spec().is_unpartitioned() {
-        return Err(layout("default partition spec is not unpartitioned"));
-    }
-    let unsorted = SortOrder::unsorted_order().order_id;
-    if metadata.default_sort_order_id() != unsorted
-        || !metadata
-            .sort_order_by_id(unsorted)
-            .is_some_and(|order| order.is_unsorted())
-    {
-        return Err(layout("default sort order is not unsorted"));
-    }
+    let order = metadata
+        .sort_order_by_id(metadata.default_sort_order_id())
+        .ok_or_else(|| layout("unknown default sort order"))?;
+    validate_layout(
+        requested,
+        &table.current_schema_ref(),
+        metadata.default_partition_spec(),
+        order,
+    )?;
     let properties = metadata.table_properties();
     if properties
         .encryption_key_id()
@@ -147,23 +146,24 @@ pub(super) async fn inspect<'a>(
                     "manifest summary hides live files from scan planning",
                 ));
             }
-            if !spec.is_unpartitioned()
+            if (spec != metadata.default_partition_spec().as_ref()
+                && !(spec.is_unpartitioned()
+                    && metadata.default_partition_spec().is_unpartitioned()))
                 || spec.spec_id() != entry.partition_spec_id
                 || metadata
                     .partition_spec_by_id(entry.partition_spec_id)
                     .is_none_or(|known| known.as_ref() != spec)
                 || file.partition().fields().len() != spec.fields().len()
-                || file.partition().iter().any(|value| value.is_some())
+                || (spec.is_unpartitioned() && file.partition().iter().any(|value| value.is_some()))
             {
-                return Err(layout("live file uses a partitioned or unknown spec"));
+                return Err(layout(
+                    "live file uses a different or unknown partition spec",
+                ));
             }
-            // Iceberg treats an absent file sort ID as unsorted. A nonzero ID
-            // must not be treated as unsorted merely because its definition is gone.
-            if file
-                .sort_order_id()
-                .is_some_and(|id| i64::from(id) != unsorted)
+            if i64::from(file.sort_order_id().unwrap_or_default())
+                != metadata.default_sort_order_id()
             {
-                return Err(layout("live file uses a sorted or unknown sort order"));
+                return Err(layout("live file uses a different or unknown sort order"));
             }
             if file.file_format() != DataFileFormat::Parquet || file.file_path().is_empty() {
                 return Err(layout(
@@ -287,6 +287,7 @@ impl RewriteBase<'_> {
                 Source::Post(scratch),
                 !removals.is_empty(),
                 submitted,
+                limits,
                 check,
                 paths,
             )
@@ -306,7 +307,14 @@ impl RewriteBase<'_> {
         paths: &Arc<Mutex<Vec<String>>>,
     ) -> Result<Staged> {
         let additions = self
-            .output(Source::Compact(&pair), true, 0, check, paths)
+            .output(
+                Source::Compact(&pair),
+                true,
+                0,
+                WriterLimits::default(),
+                check,
+                paths,
+            )
             .await?;
         Ok(Staged {
             inserted: 0,
@@ -321,6 +329,7 @@ impl RewriteBase<'_> {
         mut source: Source<'_>,
         scan_files: bool,
         submitted: u64,
+        limits: WriterLimits,
         check: &dyn Fn() -> Result<()>,
         paths: &Arc<Mutex<Vec<String>>>,
     ) -> Result<Vec<DataFile>> {
@@ -380,24 +389,36 @@ impl RewriteBase<'_> {
                 DataFileFormat::Parquet,
             ),
         );
-        let spec = table.metadata().default_partition_spec();
-        let partition = PartitionKey::new(
-            spec.as_ref().clone(),
-            table.current_schema_ref(),
-            // The pin also considers a spec of only void transforms
-            // unpartitioned. Those fields still need explicit null slots.
-            Struct::from_iter(std::iter::repeat_n(None, spec.fields().len())),
-        );
-        check()?;
-        let mut writer = DataFileWriterBuilder::new(rolling)
-            .build(Some(partition))
-            .await
-            .map_err(native("open rolling data writer"))?;
-        let written = async {
+        let mut writer = PartitionWriter::new(table, rolling);
+        let ordered = !table.metadata().default_partition_spec().is_unpartitioned()
+            || !table.metadata().default_sort_order().is_unsorted();
+        let options = match &source {
+            Source::Post(scratch) if ordered => {
+                let remaining = match limits.max_scratch_bytes {
+                    Some(limit) => limit.saturating_sub(scratch.bytes()?),
+                    None => u64::MAX,
+                };
+                let options = crate::SearchOptions::default().with_scratch_root(scratch.path());
+                Some(if remaining == 0 {
+                    options.with_spill_enabled(false)
+                } else {
+                    options.with_spill_bytes(remaining)?
+                })
+            }
+            Source::Compact(_) if ordered => {
+                return Err(Error::UnsupportedLayout {
+                    table: table.identifier().clone(),
+                    reason: "compaction requires an unpartitioned, unsorted table",
+                });
+            }
+            _ => None,
+        };
+        let sort_schema = layout.clone();
+        let produce = async |mut sink: BatchSink<'_>| {
             check()?;
             let survivors = match tasks {
                 Some(tasks) => {
-                    self.rewrite_survivors(&mut source, tasks, &layout, &mut writer, check)
+                    self.rewrite_survivors(&mut source, tasks, &layout, &mut sink, check)
                         .await?
                 }
                 None => 0,
@@ -418,24 +439,28 @@ impl RewriteBase<'_> {
                     }
                 })?;
                 check()?;
-                writer
-                    .write(output)
-                    .await
-                    .map_err(native("write replay batch"))?;
+                sink.write(output, "write replay batch").await?;
                 check()?;
             }
             survivors
                 .checked_add(submitted)
                 .ok_or(Error::ScratchRowOverflow)
-        }
-        .await;
+        };
+        let written = if let Some(options) = options {
+            // Backpressure keeps only a bounded number of input batches queued.
+            let (tx, rx) = mpsc::channel(1);
+            futures::try_join!(
+                produce(BatchSink::Sort(tx)),
+                writer.sort(rx, sort_schema, options, check)
+            )
+            .map(|(rows, ())| rows)
+        } else {
+            produce(BatchSink::Direct(&mut writer)).await
+        };
 
         // Do not short-circuit on a scan, write or cancellation error; close the
         // native writer and retain paths even if close returns no descriptors.
-        let closed = writer
-            .close()
-            .await
-            .map_err(native("close rolling data writer"));
+        let closed = writer.close().await;
         let expected = match written {
             Ok(expected) => expected,
             Err(primary) => {
@@ -476,7 +501,7 @@ impl RewriteBase<'_> {
         source: &mut Source<'_>,
         mut tasks: FileScanTaskStream,
         layout: &SchemaRef,
-        writer: &mut StagingWriter,
+        writer: &mut BatchSink<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
         let reader = self
@@ -620,10 +645,7 @@ impl RewriteBase<'_> {
                     })?;
                 survivors = add_rows(survivors, kept.num_rows())?;
                 check()?;
-                writer
-                    .write(kept)
-                    .await
-                    .map_err(native("write survivor batch"))?;
+                writer.write(kept, "write survivor batch").await?;
                 check()?;
             }
             if let Some(positions) = positions {
@@ -705,8 +727,8 @@ fn native(operation: &'static str) -> impl FnOnce(iceberg::Error) -> Error {
     }
 }
 
-type StagingWriter =
-    DataFileWriter<TrackedParquet, DefaultLocationGenerator, DefaultFileNameGenerator>;
+#[cfg(test)]
+use iceberg::spec::{SortOrder, Struct};
 
 /// Capture each actual `OutputFile` before the first Parquet write; native close
 /// can otherwise lose descriptors for all rolled files when just the last fails.

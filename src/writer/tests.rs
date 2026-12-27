@@ -505,13 +505,13 @@ async fn rejects_unsupported_metadata_before_reader_access() {
             FormatVersion::V3,
             true,
             false,
-            "default partition spec is not unpartitioned",
+            "unsupported partition transform or source",
         ),
         (
             FormatVersion::V3,
             false,
             true,
-            "default sort order is not unsorted",
+            "unsupported sort transform or source",
         ),
     ] {
         let mut creation = fixture.creation();
@@ -523,7 +523,7 @@ async fn rejects_unsupported_metadata_before_reader_access() {
         if partitioned {
             creation.partition_spec = Some(
                 PartitionSpec::builder(creation.schema.clone())
-                    .add_partition_field("id", "partition_id", Transform::Identity)
+                    .add_partition_field("id", "partition_id", Transform::Bucket(8))
                     .unwrap()
                     .build()
                     .unwrap()
@@ -536,7 +536,7 @@ async fn rejects_unsupported_metadata_before_reader_access() {
                 SortOrder::builder()
                     .with_sort_field(SortField {
                         source_id: id,
-                        transform: Transform::Identity,
+                        transform: Transform::Truncate(3),
                         direction: SortDirection::Ascending,
                         null_order: NullOrder::First,
                     })
