@@ -8,7 +8,7 @@ use super::{ICEBERG_ITEMS, Record, fragment, validate};
 use crate::Error;
 
 fn table() -> TableIdent {
-    TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into())
+    TableIdent::new(NamespaceIdent::new("icestac".into()), "catalog".into())
 }
 
 fn links(id: &str, parents: &[&str], children: &[&str]) -> Vec<Link> {

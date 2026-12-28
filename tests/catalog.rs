@@ -40,7 +40,7 @@ impl Fixture {
         Self {
             _warehouse: warehouse,
             catalog: Arc::new(catalog),
-            table: TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into()),
+            table: TableIdent::new(NamespaceIdent::new("icestac".into()), "catalog".into()),
         }
     }
 

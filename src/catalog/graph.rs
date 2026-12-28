@@ -1,4 +1,4 @@
-//! Cross-record checks for a single snapshot of the records table.
+//! Cross-record checks for a single snapshot of the catalog table.
 
 use std::collections::{HashMap, HashSet};
 

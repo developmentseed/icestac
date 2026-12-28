@@ -4,6 +4,25 @@ icestac converts flattened STAC Item Arrow schemas to Apache Iceberg v3 schemas,
 
 See [Where icestac uses iceberg-rust and DataFusion](docs/iceberg-rust-integration.md) for the search and write paths and the patches we carry in the Iceberg fork.
 
+## Who configures the Iceberg catalog?
+
+Your application does. If you already have an Iceberg catalog, pass it to `StacCatalog::new` along with the identifier of the table that holds Catalogs and Collections. You don't need a second set of settings for icestac.
+
+```mermaid
+flowchart TD
+    app["Application: CLI, STAC API or ingest worker<br/>Configuration, credentials, resource limits and I/O"]
+    loader["iceberg-catalog-loader<br/>Builds a catalog from native properties"]
+    lib["icestac<br/>Catalogs, Collections, Item writes and search"]
+    ice["iceberg-rust<br/>Catalog, tables and file I/O"]
+    app -->|Catalog type, properties and storage factory| loader
+    loader -->|Configured catalog| app
+    app -->|Catalog or table| lib
+    loader --> ice
+    lib --> ice
+```
+
+The planned CLI is one example. It will read configuration and use `iceberg-catalog-loader` to construct the catalog. Other applications can use a backend's builder directly. Either way, the library uses the catalog you supply.
+
 ## Rust schema conversion
 
 `icestac::item_schema(&arrow_schema::Schema)` returns an Iceberg schema without reading rows or accessing a catalog. Use a native Iceberg catalog to create a table.
@@ -72,7 +91,7 @@ use icestac::StacCatalog;
 use stac::{Catalog, Collection};
 
 async fn setup(iceberg: Arc<dyn IcebergCatalog>) -> icestac::Result<()> {
-    let table = TableIdent::new(NamespaceIdent::new("icestac".into()), "collections".into());
+    let table = TableIdent::new(NamespaceIdent::new("icestac".into()), "catalog".into());
     let stac = StacCatalog::new(iceberg, table);
     // Creates the namespace and table, then writes the root Catalog.
     stac.init(Catalog::new("root", "Everything we host")).await?;

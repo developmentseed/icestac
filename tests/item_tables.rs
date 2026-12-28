@@ -23,12 +23,12 @@ use tempfile::tempdir;
 const ICEBERG: &str = "application/x-apache-iceberg";
 
 /// The Catalog and Collection table, in the same namespace as the fixture's Item table.
-fn records_table(fixture: &Fixture) -> TableIdent {
-    TableIdent::new(fixture.ident.namespace().clone(), "collections".into())
+fn catalog_table(fixture: &Fixture) -> TableIdent {
+    TableIdent::new(fixture.ident.namespace().clone(), "catalog".into())
 }
 
 fn open(fixture: &Fixture, catalog: Arc<dyn IcebergCatalog>) -> StacCatalog {
-    StacCatalog::new(catalog, records_table(fixture))
+    StacCatalog::new(catalog, catalog_table(fixture))
 }
 
 /// A catalog holding the root, [`COLLECTION`] and a second Collection `other`.
@@ -433,7 +433,7 @@ async fn links_an_existing_table_only_if_its_items_match() {
 
     // Repeating the link adds no commit.
     let records = || async {
-        let table = fixture.catalog.load_table(&records_table(&fixture)).await;
+        let table = fixture.catalog.load_table(&catalog_table(&fixture)).await;
         snapshots(&table.unwrap())
     };
     let before = records().await;
@@ -468,12 +468,8 @@ async fn invalid_links_leave_no_table_or_link_behind() {
         stac.link_item_table(COLLECTION, "missing").await,
         Err(Error::TableNotFound { table, .. }) if table.name() == "missing"
     ));
-    // The records table is not an Item table.
-    assert!(
-        stac.link_item_table(COLLECTION, "collections")
-            .await
-            .is_err()
-    );
+    // The catalog table is not an Item table.
+    assert!(stac.link_item_table(COLLECTION, "catalog").await.is_err());
     let not_items = Schema::builder().build().unwrap();
     assert!(
         stac.create_item_table(COLLECTION, "unused", not_items)
@@ -507,7 +503,7 @@ async fn invalid_links_leave_no_table_or_link_behind() {
         .map(|table| table.name().to_owned())
         .collect();
     tables.sort();
-    assert_eq!(tables, ["collections", "items_table", "mine"]);
+    assert_eq!(tables, ["catalog", "items_table", "mine"]);
 
     // A link whose table is gone is broken, not empty, and is not refilled.
     let mine = TableIdent::new(namespace.clone(), "mine".into());
@@ -723,7 +719,7 @@ fn futures_can_move_between_threads() {
 
 #[derive(Debug)]
 enum Fault {
-    /// Return the nth load of the records table as it was before another
+    /// Return the nth load of the catalog table as it was before another
     /// writer adds the Catalog `concurrent`.
     ChangeAfterLoad(usize),
     /// Apply the first update, then report a failure.
@@ -734,7 +730,7 @@ enum Fault {
 #[derive(Debug)]
 struct FaultyCatalog {
     inner: Arc<MemoryCatalog>,
-    records: TableIdent,
+    catalog_table: TableIdent,
     fault: Mutex<Option<Fault>>,
 }
 
@@ -742,7 +738,7 @@ impl FaultyCatalog {
     fn new(fixture: &Fixture, fault: Fault) -> Arc<Self> {
         Arc::new(Self {
             inner: fixture.catalog.clone(),
-            records: records_table(fixture),
+            catalog_table: catalog_table(fixture),
             fault: Mutex::new(Some(fault)),
         })
     }
@@ -756,7 +752,7 @@ impl IcebergCatalog for FaultyCatalog {
             // Drop the lock before awaiting below.
             let mut fault = self.fault.lock().unwrap();
             match &mut *fault {
-                Some(Fault::ChangeAfterLoad(remaining)) if *ident == self.records => {
+                Some(Fault::ChangeAfterLoad(remaining)) if *ident == self.catalog_table => {
                     *remaining -= 1;
                     let now = *remaining == 0;
                     if now {
@@ -768,7 +764,7 @@ impl IcebergCatalog for FaultyCatalog {
             }
         };
         if change {
-            StacCatalog::new(self.inner.clone(), self.records.clone())
+            StacCatalog::new(self.inner.clone(), self.catalog_table.clone())
                 .create_catalog(Catalog::new("concurrent", "Wins the race"), &[])
                 .await
                 .unwrap();
