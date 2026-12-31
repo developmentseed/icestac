@@ -6,10 +6,37 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+arrow-array = "60.2"
+arrow-buffer = "60.2"
+arrow-cast = "60.2"
+arrow-ipc = "60.2"
 arrow-schema = "60.2"
+arrow-select = "60.2"
+async-trait = "0.1"
+chrono = "0.4"
+cql2 = "0.6.1"
+datafusion = { version = "56", default-features = false }
+futures = "0.3"
+geo = "0.34"
+geo-traits = "0.3"
+geojson = "1"
 iceberg.workspace = true
+parquet-variant-compute = "60.2"
+percent-encoding = "2"
+# Matches the libsqlite3-sys 0.40 that the fork's SQL catalog (SQLx 0.9.1) links, so an
+# application using both gets one SQLite library.
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+stac = "0.17.7"
+tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+wkb = "0.9"
 
 [dev-dependencies]
+parquet = { version = "60.2", default-features = false, features = ["arrow"] }
 parquet-geospatial = "60.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
