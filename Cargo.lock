@@ -3573,6 +3573,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "iceberg-maintenance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-cast",
+ "arrow-row",
+ "arrow-schema",
+ "async-trait",
+ "datafusion",
+ "futures",
+ "hex",
+ "iceberg",
+ "iceberg-catalog-rest",
+ "iceberg-catalog-sql",
+ "iceberg-storage-opendal",
+ "parquet",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
 source = "git+https://github.com/hrodmn/iceberg-rust.git?rev=f79089b04b5516d6c0b351ace68559a0ebb9606e#f79089b04b5516d6c0b351ace68559a0ebb9606e"

@@ -8,6 +8,11 @@
       "extra-files": [
         {
           "type": "toml",
+          "path": "crates/iceberg-maintenance/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
           "path": "crates/icestac/Cargo.toml",
           "jsonpath": "$.package.version"
         },
