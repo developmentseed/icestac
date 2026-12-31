@@ -2,7 +2,7 @@
 
 The root `docker-compose.yml` runs a Lakekeeper REST catalog, PostgreSQL and MinIO for trying the CLI against a REST catalog. It uses fixed development credentials and binds every port to `127.0.0.1`. Don't use real credentials or expose these services.
 
-Use this stack when you want a catalog that keeps its tables between sessions, for example to follow the README quickstart. The [Lakekeeper example](../../examples/lakekeeper/README.md) is a separate, disposable stack on ports 19181 and 19900. It runs one scripted insert-and-correct check, and you discard it with `docker compose down -v`. The two stacks use different Compose project names and ports, so they can run at the same time.
+Use this stack when you want a catalog that keeps its tables between sessions, for example to follow the README quickstart or the daily HLS replay. The [Lakekeeper example](../../examples/lakekeeper/README.md) is a separate, disposable stack on ports 19181 and 19900. It runs one scripted insert-and-correct check, and you discard it with `docker compose down -v`. The two stacks use different Compose project names and ports, so they can run at the same time.
 
 | Service | Address |
 | --- | --- |
@@ -47,6 +47,8 @@ icestac --config "$config" catalog get archive | jq
 Lakekeeper resolves `icestac_dev.catalog` in the `dev` warehouse. The CLI reads and writes the table files in MinIO.
 
 The first time, the `catalog get` above fails because the records table doesn't exist yet. Run `init` and the rest of the STAC commands from [Create a STAC Catalog](../../README.md#create-a-stac-catalog). If you've already initialized the records table, skip `init`. After restarting the stack, set `config` again and rerun `catalog get` to check the existing root.
+
+For [offline compaction](../../docs/maintenance.md), start with `compact --dry-run`. The [daily HLS replay](../../examples/hls-daily/README.md) exercises `--apply-all` in a fresh Lakekeeper namespace.
 
 ## Start over
 

@@ -1,3 +1,4 @@
+mod compact;
 mod input;
 mod table;
 
@@ -46,6 +47,8 @@ enum Command {
     /// Create or adopt an Item table for a Collection.
     #[command(subcommand)]
     Table(table::TableCommand),
+    /// Compact whole Item partitions offline. Exclude writers and relinking until exit.
+    Compact(compact::Compact),
     /// Upsert one local Arrow IPC or Parquet file into the linked Item table.
     Load {
         collection: String,
@@ -137,6 +140,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         .transpose()?;
     let settings = Settings::read(cli.config.as_deref(), json.as_deref())?;
     match cli.command {
+        Command::Compact(c) => return c.run(settings).await,
         Command::Table(command) => command.run(settings).await,
         Command::Load {
             collection,
