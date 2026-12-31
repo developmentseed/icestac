@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/icestac",
+]
+resolver = "3"
+
+# Keep all adapters on the same revision.
+[workspace.dependencies]
+iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e" }
+iceberg-catalog-loader = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e" }
+iceberg-catalog-rest = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e" }
+iceberg-catalog-sql = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e" }
+iceberg-storage-opendal = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e", default-features = false, features = ["opendal-s3"] }
+
+[profile.dev]
+debug = "line-tables-only"

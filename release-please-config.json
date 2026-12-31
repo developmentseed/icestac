@@ -1,10 +1,22 @@
 {
-  "release-type": "python",
+  "release-type": "simple",
   "packages": {
     ".": {
-      "release-type": "python",
+      "component": "icestac",
       "changelog-path": "CHANGELOG.md",
-      "extra-files": ["uv.lock"]
+      "bump-minor-pre-major": true,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "crates/icestac/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(!@.source)].version"
+        }
+      ]
     }
   }
 }
