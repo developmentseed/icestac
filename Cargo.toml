@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/icestac",
+    "crates/icestac-cli",
 ]
 resolver = "3"
 

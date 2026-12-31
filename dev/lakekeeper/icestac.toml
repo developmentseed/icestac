@@ -1,0 +1,19 @@
+# icestac CLI settings for the Lakekeeper stack in the root docker-compose.yml.
+# Requires `127.0.0.1 minio` in /etc/hosts; see README.md in this directory.
+namespace = "icestac_dev"
+storage = "s3"
+
+[catalog]
+type = "rest"
+name = "lakekeeper"
+
+[catalog.properties]
+uri = "http://127.0.0.1:8181/catalog"
+warehouse = "dev"
+# Lakekeeper replaces this endpoint with the warehouse's http://minio:9000.
+"s3.endpoint" = "http://minio:9000"
+"s3.path-style-access" = "true"
+"s3.region" = "us-east-1"
+# Fixed development credentials from docker-compose.yml. Never put real keys here.
+"s3.access-key-id" = "devuser"
+"s3.secret-access-key" = "devpassword"
