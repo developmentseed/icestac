@@ -488,7 +488,7 @@ impl StacCatalog {
 
     /// Load the Item table linked to the Collection `collection_id`.
     ///
-    /// For writes use [`Self::item_writer`].
+    /// Pass the result to [`search`](crate::search). For writes use [`Self::item_writer`].
     ///
     /// # Errors
     ///
