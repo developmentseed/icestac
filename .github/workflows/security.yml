@@ -17,6 +17,7 @@ jobs:
     name: Audit workflows
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       security-events: write # required to upload the zizmor security result
     steps:
       - name: Checkout repository

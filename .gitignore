@@ -1,15 +1,5 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-.coverage
-coverage.xml
-
-# Virtual environments
-.venv
+# Rust build artifacts
+/target/
 
 minio-data/
 
