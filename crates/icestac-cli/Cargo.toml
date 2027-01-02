@@ -22,6 +22,7 @@ iceberg.workspace = true
 iceberg-catalog-loader.workspace = true
 iceberg-storage-opendal.workspace = true
 icestac = { path = "../icestac" }
+iceberg-maintenance = { path = "../iceberg-maintenance" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The loader enables SQLx Any, but the application supplies the database driver.

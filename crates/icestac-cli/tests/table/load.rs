@@ -1,21 +1,28 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{
-    ArrayRef, ListArray, RecordBatch, StringArray, StructArray, new_empty_array, new_null_array,
+    Array, ArrayRef, BinaryArray, Float64Array, ListArray, RecordBatch, StringArray, StructArray,
+    new_empty_array, new_null_array,
 };
-use arrow_buffer::OffsetBuffer;
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_ipc::writer::{FileWriter, StreamWriter};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
+use iceberg::spec::{Operation, PrimitiveLiteral};
+use iceberg::table::Table;
 use icestac::{SearchRequest, search};
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet_geospatial::{WkbMetadata, WkbType};
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, SqliteConnection};
+use stac::Bbox;
 use tempfile::tempdir_in;
 
 use super::{CREATE, add_collection, failure, reopen, schema, setup, success};
@@ -224,6 +231,466 @@ async fn check(dir: &Path, ack: &Value, inserted: u64, replaced: u64, expected: 
             .map(|(id, title)| (id.to_string(), title.to_string()))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn compact_cli_rejects_stale_plans_and_replans_batch() {
+    let tmp = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let dir = tmp.path();
+    let run = setup(dir);
+    let path = dir.join("input");
+    ipc(&path, &[item("A", "one", "scenes")]);
+    success(run(&[CREATE, &["--partition", "identity:title"]].concat()));
+    let append = |id: &str, title: &str| {
+        ipc(&path, &[item(id, title, "scenes")]);
+        success(run(&[LOAD, &["--append"]].concat()));
+    };
+    let args = &["compact", "scenes", "--max-input-bytes", "1048576"] as &[&str];
+    let dry = || success(run(&[args, &["--dry-run"]].concat()));
+    append("A", "one");
+    append("B", "one");
+    let initial = dry();
+    let id = initial["inventory"]["partitions"][0]["plan_id"]
+        .as_str()
+        .unwrap();
+    let apply = [args, &["--apply", id]].concat();
+    assert_eq!(initial, dry());
+    let low = run(&["compact", "scenes", "--max-input-bytes", "1", "--apply-all"]);
+    assert_eq!(low.status.code(), Some(3));
+    assert_eq!(success(run(&apply))["results"][0]["status"], "committed");
+    failure(run(&apply), "stale");
+    append("C", "one");
+    append("D", "two");
+    append("E", "two");
+    let batch = success(run(&[args, &["--apply-all"]].concat()));
+    let reports = batch["results"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    for result in reports {
+        assert_eq!(result["status"], "committed");
+        assert_eq!(result["output_files"], 1);
+    }
+    assert!(
+        dry()["inventory"]["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["reason"] == "skip")
+    );
+}
+
+#[tokio::test]
+async fn compact_batch_keeps_earlier_commits_and_reports_unvisited_keys() {
+    let tmp = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let dir = tmp.path();
+    let run = setup(dir);
+    let path = dir.join("input");
+    ipc(&path, &[item("first", "a", "scenes")]);
+    success(run(&[CREATE, &["--partition", "identity:title"]].concat()));
+    for i in 0..2 {
+        for key in ["a", "b", "c"] {
+            ipc(&path, &[item(&format!("{key}{i}"), key, "scenes")]);
+            success(run(&[LOAD, &["--append"]].concat()));
+        }
+    }
+    // Leave the manifests intact but make one input unavailable to the second rewrite.
+    let t = reopen(dir).await.item_table("scenes").await.unwrap();
+    let mut tasks = t.scan().build().unwrap().plan_files().await.unwrap();
+    while let Some(task) = tasks.try_next().await.unwrap() {
+        if task.data_file_path().contains("title=b/") {
+            fs::rename(task.data_file_path(), dir.join("unavailable.parquet")).unwrap();
+            break;
+        }
+    }
+    assert!(dir.join("unavailable.parquet").is_file());
+    let args = &["compact", "scenes", "--max-input-bytes", "1048576"] as &[&str];
+    let out = run(&[args, &["--apply-all"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let reports = v["results"].as_array().unwrap();
+    assert_eq!(
+        reports
+            .iter()
+            .map(|v| v["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["committed", "rejected", "unvisited"]
+    );
+    assert!(!v.to_string().contains(dir.to_str().unwrap()));
+    let dry = success(run(&[args, &["--dry-run"]].concat()));
+    assert_eq!(dry["inventory"]["snapshot_id"], reports[0]["snapshot_id"]);
+    assert_eq!(dry["inventory"]["partitions"][2]["files"], 2);
+}
+
+#[tokio::test]
+async fn compact_three_files_and_redeliver() {
+    use iceberg_maintenance::{Attempt, Control, Limits, Outcome, Policy, compact_partition, plan};
+    let tmp = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let dir = tmp.path();
+    let run = setup(dir);
+    let path = dir.join("input");
+    for id in ["C", "A", "B"] {
+        ipc(&path, &[item(id, id, "scenes")]);
+        if id == "C" {
+            success(run(&[
+                CREATE,
+                &[
+                    "--partition",
+                    "identity:collection",
+                    "--partition",
+                    "month:datetime",
+                    "--sort",
+                    "datetime",
+                    "--sort",
+                    "id",
+                ],
+            ]
+            .concat()));
+        }
+        success(run(&[LOAD, &["--append"]].concat()));
+    }
+    let catalog = super::backend(dir).await;
+    let table = reopen(dir).await.item_table("scenes").await.unwrap();
+    let mut policy = Policy {
+        binding: "scenes".into(),
+        limits: Limits {
+            max_input_bytes: 1,
+            max_files: 4,
+            sort_memory_bytes: 64 << 20,
+            spill_bytes: 32 << 20,
+        },
+    };
+    let control = Control::default();
+    let deferred = plan(&table, None, &policy, &control).await.unwrap();
+    assert_eq!(deferred.partitions[0].reason, "deferred");
+    policy.limits.max_input_bytes = 1 << 20;
+    let inv = plan(&table, None, &policy, &control).await.unwrap();
+    let d = &inv.partitions[0];
+    assert_eq!(d.files, 3);
+    let apply = || {
+        compact_partition(
+            catalog.as_ref(),
+            &table,
+            &policy,
+            Attempt {
+                work_id: "test-event",
+                plan_id: d.plan_id.as_ref().unwrap(),
+                key: &d.key,
+                scratch_root: Some(dir),
+                control: &control,
+            },
+        )
+    };
+    let first = apply().await;
+    assert!(
+        matches!(first.outcome, Outcome::Committed { .. }),
+        "{first:?}"
+    );
+    assert_eq!(first.output_files, 1);
+    let again = apply().await;
+    assert!(matches!(again.outcome, Outcome::Committed { .. }));
+    assert_eq!(again.output_files, 0);
+    let after = catalog.load_table(table.identifier()).await.unwrap();
+    let inv = plan(&after, None, &policy, &control).await.unwrap();
+    assert_eq!(inv.partitions[0].reason, "skip");
+    assert_eq!(inv.partitions[0].rows, 3);
+    ipc(&path, &[item("C", "corrected", "scenes")]);
+    let ack = success(run(LOAD));
+    check(
+        dir,
+        &ack,
+        0,
+        1,
+        &[("A", "A"), ("B", "B"), ("C", "corrected")],
+    )
+    .await;
+}
+
+fn point_items(ids: std::ops::Range<usize>, title: &str) -> RecordBatch {
+    let mut fields = schema().fields().to_vec();
+    let n = ids.len();
+    let points = || {
+        ids.clone()
+            .map(|i| (i % 2 == 1).then_some(if i < 513 { 0.0_f64 } else { 10.0 }))
+    };
+    let wkb = points().map(|x| {
+        x.map(|x| {
+            let mut bytes = vec![1, 1, 0, 0, 0]; // little-endian Point
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(0.0_f64.to_le_bytes());
+            bytes
+        })
+    });
+    let bbox = StructArray::from(
+        [
+            ("xmin", false),
+            ("ymin", true),
+            ("xmax", false),
+            ("ymax", true),
+        ]
+        .into_iter()
+        .map(|(name, y)| {
+            (
+                Arc::new(Field::new(name, DataType::Float64, false)),
+                Arc::new(Float64Array::from_iter_values(
+                    points().map(|x| if y { 0.0 } else { x.unwrap_or_default() }),
+                )) as ArrayRef,
+            )
+        })
+        .collect::<Vec<_>>(),
+    );
+    let bbox = StructArray::new(
+        bbox.fields().clone(),
+        bbox.columns().to_vec(),
+        Some(NullBuffer::from_iter(points().map(|p| p.is_some()))),
+    );
+    fields.push(Arc::new(Field::new_struct(
+        "bbox",
+        bbox.fields().clone(),
+        true,
+    )));
+    let DataType::List(link) = fields[6].data_type() else {
+        unreachable!()
+    };
+    let DataType::Struct(assets) = fields[7].data_type() else {
+        unreachable!()
+    };
+    let DataType::Struct(asset) = assets[0].data_type() else {
+        unreachable!()
+    };
+    let strings = |s| Arc::new(StringArray::from(vec![s; n])) as ArrayRef;
+    let columns: Vec<ArrayRef> = vec![
+        strings("Feature"),
+        Arc::new(StringArray::from_iter_values(
+            ids.clone().map(|i| format!("{i:04}")),
+        )),
+        strings("scenes"),
+        strings(title),
+        Arc::new(BinaryArray::from_iter(wkb)),
+        new_null_array(fields[5].data_type(), n),
+        Arc::new(ListArray::new(
+            link.clone(),
+            OffsetBuffer::new_zeroed(n),
+            new_empty_array(link.data_type()),
+            None,
+        )),
+        Arc::new(StructArray::new(
+            assets.clone(),
+            vec![Arc::new(StructArray::new(
+                asset.clone(),
+                vec![Arc::new(StringArray::from_iter_values(
+                    ids.map(|i| format!("{i}.tif")),
+                ))],
+                None,
+            ))],
+            None,
+        )),
+        Arc::new(bbox),
+    ];
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+async fn item_rows_at(table: &Table, snapshot: i64) -> BTreeMap<String, (RecordBatch, i64, i64)> {
+    let schema = table.current_schema_ref();
+    let fields = schema.as_struct().fields();
+    let mut batches = table
+        .scan()
+        .snapshot_id(snapshot)
+        .select(
+            fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .chain(["_row_id", "_last_updated_sequence_number"]),
+        )
+        .build()
+        .unwrap()
+        .to_arrow(Default::default())
+        .await
+        .unwrap();
+    let mut rows = BTreeMap::new();
+    while let Some(batch) = batches.try_next().await.unwrap() {
+        let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
+        let lineage = |name, index| {
+            let array = batch.column_by_name(name).unwrap();
+            let (values, index) = if let Some(run) = array.as_run_opt::<Int32Type>() {
+                (
+                    run.values().as_primitive::<Int64Type>(),
+                    run.get_physical_index(index),
+                )
+            } else {
+                (array.as_primitive::<Int64Type>(), index)
+            };
+            assert!(!values.is_null(index));
+            values.value(index)
+        };
+        let payload = batch
+            .project(&(0..fields.len()).collect::<Vec<_>>())
+            .unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let row = (
+                payload.slice(i, 1),
+                lineage("_row_id", i),
+                lineage("_last_updated_sequence_number", i),
+            );
+            assert!(rows.insert(id.unwrap().to_owned(), row).is_none());
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn compact_preserves_item_values_spatial_search_and_lineage() {
+    let tmp = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let dir = tmp.path();
+    let run = setup(dir);
+    let input = dir.join("input");
+    // Each input file crosses the companion's 512-row read boundary.
+    for start in [0, 513] {
+        ipc(&input, &[point_items(start..start + 513, "original")]);
+        if start == 0 {
+            success(run(CREATE));
+        }
+        success(run(&[LOAD, &["--append"]].concat()));
+    }
+    let catalog = reopen(dir).await;
+    let table = catalog.item_table("scenes").await.unwrap();
+    let base = table.metadata().current_snapshot_id().unwrap();
+    let expected = item_rows_at(&table, base).await;
+    assert_eq!(expected.len(), 1026);
+    let result = success(run(&[
+        "compact",
+        "scenes",
+        "--apply-all",
+        "--max-input-bytes",
+        "1048576",
+    ]));
+    assert_eq!(result["results"][0]["status"], "committed");
+    assert_eq!(result["results"][0]["input_files"], 2);
+    assert_eq!(result["results"][0]["output_files"], 1);
+    let compacted = catalog.item_table("scenes").await.unwrap();
+    let head = compacted.metadata().current_snapshot().unwrap();
+    let replace = head.snapshot_id();
+    assert_eq!(head.parent_snapshot_id(), Some(base));
+    assert_eq!(head.summary().operation, Operation::Replace);
+    assert_eq!(item_rows_at(&compacted, replace).await, expected);
+
+    let geometry = compacted
+        .current_schema_ref()
+        .field_by_name("geometry")
+        .unwrap()
+        .id;
+    let mut tasks = compacted
+        .scan()
+        .build()
+        .unwrap()
+        .plan_files()
+        .await
+        .unwrap();
+    let task = tasks.try_next().await.unwrap().unwrap();
+    let parquet = SerializedFileReader::new(File::open(task.data_file_path()).unwrap()).unwrap();
+    let groups = parquet.metadata().row_groups();
+    assert_eq!(groups.len(), 1);
+    let geo = groups[0]
+        .columns()
+        .iter()
+        .find(|c| c.column_path().string() == "geometry")
+        .unwrap();
+    let bounds = geo.geo_statistics().unwrap().bounding_box().unwrap();
+    assert_eq!(
+        (
+            bounds.get_xmin(),
+            bounds.get_ymin(),
+            bounds.get_xmax(),
+            bounds.get_ymax()
+        ),
+        (0.0, 0.0, 10.0, 0.0)
+    );
+    let reader = compacted.manifest_reader();
+    for entry in compacted
+        .manifest_list_reader(head)
+        .load()
+        .await
+        .unwrap()
+        .entries()
+    {
+        let manifest = reader.read(entry).await.unwrap();
+        for live in manifest.entries().iter().filter(|e| e.is_alive()) {
+            let file = live.data_file();
+            for (map, x) in [
+                (file.lower_bounds(), 0.0_f64),
+                (file.upper_bounds(), 10.0_f64),
+            ] {
+                assert_eq!(
+                    map[&geometry].literal(),
+                    &PrimitiveLiteral::Binary([x.to_le_bytes(), 0.0_f64.to_le_bytes()].concat())
+                );
+            }
+            assert_eq!(file.null_value_counts()[&geometry], 513);
+        }
+    }
+
+    for (bbox, ids) in [
+        (
+            [-1.0, -1.0, 1.0, 1.0],
+            (1..513).step_by(2).collect::<Vec<_>>(),
+        ),
+        ([4.0, -1.0, 6.0, 1.0], vec![]),
+    ] {
+        let mut spatial = search(
+            &compacted,
+            SearchRequest::new().bbox(Bbox::TwoDimensional(bbox)),
+        )
+        .await
+        .unwrap();
+        let mut actual = vec![];
+        while let Some(batch) = spatial.batches.try_next().await.unwrap() {
+            assert_eq!(batch.column_by_name("geometry").unwrap().null_count(), 0);
+            actual.extend(
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|id| id.unwrap().parse::<usize>().unwrap()),
+            );
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, ids);
+    }
+
+    ipc(&input, &[point_items(1..2, "corrected")]);
+    let ack = success(run(LOAD));
+    assert_eq!(ack["replaced"], 1);
+    assert_eq!(ack["inserted"], 0);
+    let latest = catalog.item_table("scenes").await.unwrap();
+    let current = latest.metadata().current_snapshot().unwrap();
+    assert_eq!(current.parent_snapshot_id(), Some(replace));
+    let mut rows = item_rows_at(&latest, current.snapshot_id()).await;
+    let (corrected, id, sequence) = rows.remove("0001").unwrap();
+    let (previous, old_id, old_sequence) = &expected["0001"];
+    assert_eq!(id, *old_id);
+    assert_eq!(sequence, current.sequence_number());
+    assert!(sequence > *old_sequence);
+    assert_eq!(
+        corrected
+            .column_by_name("title")
+            .unwrap()
+            .as_string::<i32>()
+            .value(0),
+        "corrected"
+    );
+    let other_columns: Vec<_> = (0..previous.num_columns())
+        .filter(|&i| previous.schema().field(i).name() != "title")
+        .collect();
+    assert_eq!(
+        corrected.project(&other_columns).unwrap(),
+        previous.project(&other_columns).unwrap()
+    );
+    assert!(
+        rows.iter()
+            .eq(expected.iter().filter(|(id, _)| *id != "0001"))
+    );
+    for snapshot in [base, replace] {
+        assert_eq!(item_rows_at(&latest, snapshot).await, expected);
+    }
 }
 
 #[tokio::test]

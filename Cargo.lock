@@ -3678,6 +3678,7 @@ dependencies = [
  "futures",
  "iceberg",
  "iceberg-catalog-loader",
+ "iceberg-maintenance",
  "iceberg-storage-opendal",
  "icestac",
  "libc",
