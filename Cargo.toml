@@ -1,11 +1,12 @@
 [workspace]
 members = [
+    "crates/iceberg-maintenance",
     "crates/icestac",
     "crates/icestac-cli",
 ]
 resolver = "3"
 
-# Keep all adapters on the same revision.
+# Keep all adapters on the same revision. See docs/iceberg-rust-integration.md.
 [workspace.dependencies]
 iceberg = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e" }
 iceberg-catalog-loader = { git = "https://github.com/hrodmn/iceberg-rust.git", rev = "f79089b04b5516d6c0b351ace68559a0ebb9606e" }
