@@ -35,6 +35,26 @@ use crate::{Error, Result};
 /// Field names must be unique. Top-level Iceberg metadata column names and
 /// top-level names starting with `_icestac_` are reserved.
 ///
+/// # Example
+///
+/// The caller selects the Iceberg format version when preparing table creation.
+/// Given a producer's flattened Arrow Item schema, build the request without
+/// creating the table yet:
+///
+/// ```no_run
+/// use arrow_schema::Schema as ArrowSchema;
+/// use iceberg::{TableCreation, spec::FormatVersion};
+/// use icestac::item_schema;
+///
+/// fn item_table_creation(input: &ArrowSchema) -> icestac::Result<TableCreation> {
+///     Ok(TableCreation::builder()
+///         .name("items".into())
+///         .schema(item_schema(input)?)
+///         .format_version(FormatVersion::V3)
+///         .build())
+/// }
+/// ```
+///
 /// # Errors
 ///
 /// Returns an error for missing, reserved, duplicate or incompatible fields.
@@ -89,26 +109,52 @@ pub(crate) fn validate_item_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_item_shape(item: &StructType) -> Result<i32> {
+pub(crate) fn validate_item_shape(item_schema: &StructType) -> Result<i32> {
     let is_string = |ty: &Type| matches!(ty, Type::Primitive(PrimitiveType::String));
-    let id = require(item, "id", "string", is_string)?.id;
-    require(item, "type", "string", is_string)?;
-    require(item, "collection", "string", is_string)?;
-    require(item, "geometry", "geometry(OGC:CRS84)", |ty| {
-        ty == &Type::Primitive(PrimitiveType::Geometry(GeometryType::default()))
-    })?;
-    require(item, "datetime", "timestamptz", |ty| {
-        matches!(ty, Type::Primitive(PrimitiveType::Timestamptz))
-    })?;
-    require(item, "assets", "struct", Type::is_struct)?;
-    let links = item
+    let id = require(item_schema.field_by_name("id"), "id", "string", is_string)?.id;
+    require(
+        item_schema.field_by_name("type"),
+        "type",
+        "string",
+        is_string,
+    )?;
+    require(
+        item_schema.field_by_name("collection"),
+        "collection",
+        "string",
+        is_string,
+    )?;
+    require(
+        item_schema.field_by_name("geometry"),
+        "geometry",
+        "geometry(OGC:CRS84)",
+        |ty| ty == &Type::Primitive(PrimitiveType::Geometry(GeometryType::default())),
+    )?;
+    require(
+        item_schema.field_by_name("datetime"),
+        "datetime",
+        "timestamptz",
+        |ty| matches!(ty, Type::Primitive(PrimitiveType::Timestamptz)),
+    )?;
+    require(
+        item_schema.field_by_name("assets"),
+        "assets",
+        "struct",
+        Type::is_struct,
+    )?;
+    let links = item_schema
         .field_by_name("links")
         .ok_or_else(|| Error::MissingField("links".into()))?;
     if let Type::List(list) = links.field_type.as_ref()
         && let Type::Struct(link) = list.element_field.field_type.as_ref()
     {
-        require(link, "links.href", "string", is_string)?;
-        require(link, "links.rel", "string", is_string)?;
+        require(
+            link.field_by_name("href"),
+            "links.href",
+            "string",
+            is_string,
+        )?;
+        require(link.field_by_name("rel"), "links.rel", "string", is_string)?;
         for field in link.fields() {
             let path = format!("links.{}", field.name);
             if matches!(field.name.as_str(), "type" | "title") && !is_string(&field.field_type) {
@@ -169,15 +215,12 @@ pub(crate) fn logical_type(mut ty: &DataType) -> &DataType {
 }
 
 fn require<'a>(
-    parent: &'a StructType,
+    field: Option<&'a NestedFieldRef>,
     path: &str,
     expected: &'static str,
     accepts: fn(&Type) -> bool,
 ) -> Result<&'a NestedFieldRef> {
-    let name = path.rsplit_once('.').map_or(path, |(_, name)| name);
-    let field = parent
-        .field_by_name(name)
-        .ok_or_else(|| Error::MissingField(path.into()))?;
+    let field = field.ok_or_else(|| Error::MissingField(path.into()))?;
     if !accepts(&field.field_type) {
         return Err(Error::InvalidType {
             field: path.into(),
