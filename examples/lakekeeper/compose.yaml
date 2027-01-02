@@ -1,0 +1,60 @@
+name: icestac-lakekeeper
+x-server: &server
+  image: quay.io/lakekeeper/catalog@sha256:72ce7b6c348690eebc0eb22f278b0eb141389805bd06b10cec8dbaff2b67dbbb
+  environment:
+    LAKEKEEPER__PG_ENCRYPTION_KEY: local-example-only
+    LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@db/postgres
+    LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@db/postgres
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres]
+      interval: 2s
+      retries: 20
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data
+    ports: ['127.0.0.1:19900:9000']
+    environment:
+      MINIO_ROOT_USER: exampleuser
+      MINIO_ROOT_PASSWORD: examplepassword
+  bucket:
+    image: minio/mc:latest
+    depends_on: [minio]
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        mc alias set demo http://minio:9000 exampleuser examplepassword --api S3v4
+        mc ready demo
+        mc mb --ignore-existing demo/warehouse
+  migrate:
+    <<: *server
+    command: migrate
+    depends_on:
+      db: {condition: service_healthy}
+  lakekeeper:
+    <<: *server
+    command: serve
+    ports: ['127.0.0.1:19181:8181']
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      bucket: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, /home/nonroot/lakekeeper, healthcheck]
+      interval: 2s
+      retries: 30
+  client:
+    build: .
+    profiles: [client]
+    volumes:
+      - ../../target/debug/icestac:/usr/local/bin/icestac:ro
+      - .:/example:ro
+    working_dir: /example
+    entrypoint: [icestac, --config, icestac.toml]
+    environment:
+      AWS_ACCESS_KEY_ID: exampleuser
+      AWS_SECRET_ACCESS_KEY: examplepassword
+      AWS_REGION: us-east-1

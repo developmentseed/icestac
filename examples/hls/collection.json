@@ -1,0 +1,14 @@
+{
+  "type": "Collection",
+  "stac_version": "1.1.0",
+  "id": "HLSS30_2.0",
+  "description": "HLS Sentinel-2 surface reflectance, January and February 2026 demo subset",
+  "license": "other",
+  "links": [],
+  "extent": {
+    "spatial": { "bbox": [[-180, -69.496807, 180, 68.512632]] },
+    "temporal": {
+      "interval": [["2026-01-01T00:00:00Z", "2026-02-28T23:59:59Z"]]
+    }
+  }
+}

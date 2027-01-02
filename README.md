@@ -7,3 +7,19 @@ Use `StacCatalog` to manage records and link an Item table to a Collection. Each
 `search` reads one Item table snapshot and returns an Arrow stream. Set spatial and datetime constraints on `SearchRequest`. CQL2 filters support scalar comparisons and boolean expressions, not the full pgstac operator set. See [search tests](crates/icestac/tests/search.rs) and [CQL2 examples](crates/icestac/tests/search_cql2.rs).
 
 Use Rust 1.95 or newer. The [workspace](Cargo.toml) pins a fork of iceberg-rust for native geometry support and unreleased write APIs. Run `cargo doc --locked --no-deps --open -p icestac` for the API reference.
+
+## Quickstart: choose an Iceberg catalog
+
+Install the CLI with `cargo install --locked --path crates/icestac-cli`. For SQLite, try the [two-month HLS walkthrough](examples/hls/README.md). For a persistent REST catalog, follow the [Lakekeeper setup](dev/lakekeeper/README.md) and set `config=dev/lakekeeper/icestac.toml`.
+
+### Create a STAC Catalog
+
+Run once in a fresh namespace:
+
+```sh
+icestac --config "$config" init --root-id archive --description 'HLS archive'
+icestac --config "$config" collection add examples/hls/collection.json
+icestac --config "$config" catalog get archive
+```
+
+See `icestac table create --help` to create an Item table from a local Parquet or Arrow IPC schema. Use `load` for corrections and `load --append` only for new Items.

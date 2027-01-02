@@ -1,0 +1,8 @@
+{
+  "type": "Collection", "stac_version": "1.1.0", "id": "scenes",
+  "description": "Example scenes", "license": "proprietary", "links": [],
+  "extent": {
+    "spatial": {"bbox": [[-180, -90, 180, 90]]},
+    "temporal": {"interval": [[null, null]]}
+  }
+}
